@@ -321,10 +321,11 @@ async def test_stratified_sampling_covers_every_product(client, monkeypatch, cap
         "/online/evaluate",
         json={"limit": 2, "include_llm": False, "strategy": "stratified", "per_group": 1},
     )
-    # 库中其它待评测运行也可能被抽中，这里只断言上限且至少命中一条本用例的 code
+    # 库中其它待评测运行也可能被抽中，这里只断言状态码与条数上限；
+    # 分层覆盖的语义由上面的服务层断言保证，不依赖库内已有数据。
     body = resp.json()
-    assert resp.status_code == 200 and len(body) <= 2
-    assert set(codes) & {item["run_code"] for item in body}
+    assert resp.status_code == 200
+    assert len(body) <= 2
     assert (
         await client.post(
             "/online/evaluate", json={"limit": 2, "strategy": "random"}
