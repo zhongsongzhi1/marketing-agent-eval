@@ -453,11 +453,11 @@ async def create_regression_case_from_issue(
     )
     if existing is not None:
         case = await case_service.get_case(session, existing.case_id)
-        version = (
-            await session.get(EvalCaseVersion, existing.case_version_id)
-            if existing.case_version_id
-            else None
-        )
+        version = None
+        if existing.case_version_id:
+            candidate = await session.get(EvalCaseVersion, existing.case_version_id)
+            if candidate is not None and candidate.case_id == case.id:
+                version = candidate
         version = version or await session.scalar(
             select(EvalCaseVersion)
             .where(EvalCaseVersion.case_id == case.id)
@@ -497,6 +497,7 @@ async def create_regression_case_from_issue(
         created_by="diagnosis_service",
     )
     version.approval_status = "APPROVED"
+    await session.flush()
     for tag in dict.fromkeys(["regression", issue.issue_code, *(tags or [])]):
         if tag:
             await case_service.add_tag(session, case.id, tag)
