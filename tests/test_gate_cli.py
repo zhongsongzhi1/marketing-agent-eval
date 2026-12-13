@@ -1,9 +1,11 @@
 import json
 
+import pytest
 from sqlalchemy import delete, select, text
 
 from app.agent.runner import StaticAgentRunner
-from app.cli import EXIT_BLOCKED, EXIT_PASSED, async_main
+from app.cli import EXIT_BLOCKED, EXIT_ERROR, EXIT_PASSED, async_main
+from app.services.task_service import InvalidTaskStateError, evaluate_gate
 from app.core.database import AsyncSessionLocal
 from app.models import EvalCase, EvalCaseVersion, EvalDataset, EvalTask
 from app.services import dataset_service, issue_service
@@ -188,3 +190,34 @@ async def test_promote_failed_results_is_idempotent_per_task(monkeypatch):
         assert existing == 1
     finally:
         await _cleanup(code)
+
+
+def test_evaluate_gate_unit():
+    assert evaluate_gate(0, 0, 1, None) is None and evaluate_gate(1, 0, 1, None) == "PASSED"
+    assert evaluate_gate(9, 1, 10, None) == "BLOCKED"
+    assert evaluate_gate(19, 1, 20, {"min_pass_rate": 0.9, "max_failed_cases": 1}) == "PASSED"
+    assert evaluate_gate(19, 1, 20, {"min_pass_rate": 0.95, "max_failed_cases": 1}) == "BLOCKED"
+    assert evaluate_gate(19, 0, 20, {"block_on": ["FAIL", "ERROR"]}) == "BLOCKED"
+    for bad in ({"min_pass_rate": 1.5}, {"max_failed_cases": -1}, {"block_on": []}):
+        with pytest.raises(InvalidTaskStateError):
+            evaluate_gate(1, 0, 1, bad)
+
+
+async def test_gate_flags_relax_blocking(monkeypatch, capsys):
+    code = "GATE-THR-001"
+    await _make_dataset(code, {"marketing_compliance": {"enabled": True, "evaluator": "rule"}})
+    monkeypatch.setattr("app.cli.get_agent_runner", lambda: StaticAgentRunner({"draft": "百分百下款 秒到账"}))
+    try:
+        exit_code = await async_main(["run", "--dataset-code", code, "--task-code", f"{code}-T1", "--min-pass-rate", "0", "--max-failed-cases", "1", "--json", "--timeout", "60"])
+        summary = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+        assert exit_code == EXIT_PASSED and summary["gate_status"] == "PASSED" and summary["failing_results"]
+        async with AsyncSessionLocal() as session:
+            config = await session.scalar(select(EvalTask.config_snapshot).where(EvalTask.id == summary["task_id"]))
+        assert config["gate"] == {"min_pass_rate": 0.0, "max_failed_cases": 1}
+    finally:
+        await _cleanup(code)
+
+
+async def test_gate_rejects_invalid_min_pass_rate(capsys):
+    assert await async_main(["run", "--dataset-code", "GATE-THR-NONE", "--min-pass-rate", "1.5"]) == EXIT_ERROR
+    assert "0,1" in capsys.readouterr().err

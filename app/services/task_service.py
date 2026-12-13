@@ -25,6 +25,39 @@ GATE_PASSED = "PASSED"
 GATE_BLOCKED = "BLOCKED"
 
 
+def _normalize_gate_config(config: dict | None) -> dict:
+    """校验并补全门禁配置，非法配置直接拒绝，避免脏配置静默放行。"""
+    if config is None:
+        return {"min_pass_rate": None, "max_failed_cases": 0, "block_on": ["FAIL"]}
+    rate = config.get("min_pass_rate")
+    if rate is not None and (isinstance(rate, bool) or not isinstance(rate, (int, float)) or not 0 <= rate <= 1):
+        raise InvalidTaskStateError(f"gate.min_pass_rate must be within [0,1], got {rate!r}")
+    max_failed = config.get("max_failed_cases", 0)
+    if isinstance(max_failed, bool) or not isinstance(max_failed, int) or max_failed < 0:
+        raise InvalidTaskStateError(f"gate.max_failed_cases must be a non-negative int, got {max_failed!r}")
+    block_on = config.get("block_on", ["FAIL"])
+    if not isinstance(block_on, (list, tuple)) or not block_on or any(item not in ("FAIL", "ERROR") for item in block_on):
+        raise InvalidTaskStateError(f"gate.block_on must be a non-empty subset of ['FAIL', 'ERROR'], got {block_on!r}")
+    return {"min_pass_rate": float(rate) if rate is not None else None, "max_failed_cases": max_failed, "block_on": list(block_on)}
+
+
+def evaluate_gate(passed_cases: int, failed_cases: int, total_cases: int, config: dict | None = None) -> str | None:
+    """按门禁配置判定结论；config 为 None 时保持"任一失败即 BLOCKED"的旧语义。"""
+    if total_cases <= 0:
+        return None
+    if config is None:
+        return None if passed_cases == 0 and failed_cases == 0 else (GATE_BLOCKED if failed_cases > 0 else GATE_PASSED)
+    gate = _normalize_gate_config(config)
+    inconclusive = max(0, total_cases - passed_cases - failed_cases)
+    if "FAIL" in gate["block_on"] and failed_cases > gate["max_failed_cases"]:
+        return GATE_BLOCKED
+    if "ERROR" in gate["block_on"] and inconclusive > 0:
+        return GATE_BLOCKED
+    if gate["min_pass_rate"] is not None and passed_cases / total_cases <= gate["min_pass_rate"]:
+        return GATE_BLOCKED
+    return GATE_PASSED
+
+
 class TaskServiceError(ValueError):
     """业务规则错误，API 层据此映射为 4xx。"""
 
@@ -69,6 +102,8 @@ async def create_task(
                 f"dataset version {version_id} is {version.status}, only PUBLISHED is evaluable"
             )
         versions.append(version)
+
+    _normalize_gate_config((config_snapshot or {}).get("gate"))
 
     task = EvalTask(
         task_code=task_code,
@@ -243,20 +278,20 @@ async def complete_task(session: AsyncSession, task_id: int) -> EvalTask:
     has_failure = await session.scalar(
         text(
             f"""
-            select exists (
-                select 1 from eval_result r
+            select count(*) from (
+                select r.case_run_id
+                from eval_result r
                 join eval_case_run cr on cr.id = r.case_run_id
                 where cr.task_id = :task_id and {NON_REPLAY_RESULT_SQL} and r.status = 'FAIL'
-            )
+                group by r.case_run_id
+            ) t
             """
         ),
         {"task_id": task_id},
     )
 
     final_status = STATUS_FAILED if failed_cases else STATUS_SUCCESS
-    gate_status = None
-    if passed_cases or has_failure:
-        gate_status = GATE_BLOCKED if has_failure else GATE_PASSED
+    gate_status = evaluate_gate(passed_cases or 0, has_failure or 0, total_cases, (task.config_snapshot or {}).get("gate") or None)
 
     result = await session.execute(
         update(EvalTask)

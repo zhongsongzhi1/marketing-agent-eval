@@ -56,6 +56,8 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--timeout", type=int, default=1800, help="整体超时（秒）")
     run.add_argument("--no-promote-issues", action="store_true", help="不自动把 FAIL 转成问题")
     run.add_argument("--json", action="store_true", help="只输出 JSON 结论")
+    run.add_argument("--min-pass-rate", type=float, help="门禁最低通过率，如 0.95（[0,1]）")
+    run.add_argument("--max-failed-cases", type=int, help="门禁允许的失败用例数（>=0），缺省 0")
 
     trend = sub.add_parser("trend", help="对比两个任务的评测趋势")
     trend.add_argument("--task-id", type=int, required=True, help="当前任务 id")
@@ -184,6 +186,13 @@ async def _failing_cases(task_id: int) -> list[dict]:
 
 
 async def run_gate(args) -> int:
+    if args.min_pass_rate is not None and not 0 <= args.min_pass_rate <= 1:
+        print("[gate] --min-pass-rate must be within [0,1]", file=sys.stderr)
+        return EXIT_ERROR
+    if args.max_failed_cases is not None and args.max_failed_cases < 0:
+        print("[gate] --max-failed-cases must be >= 0", file=sys.stderr)
+        return EXIT_ERROR
+
     version, error = await _latest_published_version(args.dataset_code, args.version)
     if version is None:
         print(f"[gate] {error}", file=sys.stderr)
@@ -192,6 +201,13 @@ async def run_gate(args) -> int:
     config = json.loads(args.config_json) if args.config_json else {}
     if not config:
         config = {"agent": {"version": "CLI"}, "channel": "WeChat"}
+
+    if args.min_pass_rate is not None or args.max_failed_cases is not None:
+        gate = config.setdefault("gate", {})
+        if args.min_pass_rate is not None:
+            gate["min_pass_rate"] = args.min_pass_rate
+        if args.max_failed_cases is not None:
+            gate["max_failed_cases"] = args.max_failed_cases
 
     task_code = args.task_code or f"GATE-{datetime.now(timezone.utc):%Y%m%d%H%M%S}"
     async with AsyncSessionLocal() as session:
