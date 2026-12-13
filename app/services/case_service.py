@@ -116,6 +116,7 @@ async def create_version(
     evaluation_specs: dict | None = None,
     product_snapshot_id: int | None = None,
     source: str = "MANUAL",
+    approval_status: str = "APPROVED",
     created_by: str | None = None,
 ) -> EvalCaseVersion:
     await get_case(session, case_id)
@@ -139,6 +140,7 @@ async def create_version(
         evaluation_specs=evaluation_specs,
         product_snapshot_id=product_snapshot_id,
         source=source,
+        approval_status=approval_status,
         created_by=created_by,
     )
     session.add(case_version)

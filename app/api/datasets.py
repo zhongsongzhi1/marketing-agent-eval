@@ -15,6 +15,7 @@ from app.schemas.dataset import (
 from app.services import dataset_service
 from app.services.dataset_service import (
     DatasetNotFoundError,
+    DatasetServiceError,
     EmptyVersionError,
     VersionNotDraftError,
 )
@@ -155,6 +156,9 @@ async def add_case_version(
         await db.rollback()
         raise _to_http_error(exc)
     except VersionNotDraftError as exc:
+        await db.rollback()
+        raise _to_http_error(exc)
+    except DatasetServiceError as exc:
         await db.rollback()
         raise _to_http_error(exc)
     except IntegrityError:
