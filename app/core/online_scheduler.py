@@ -19,6 +19,8 @@ class OnlineEvalScheduler:
         interval_seconds: float | None = None,
         batch_limit: int | None = None,
         include_llm: bool | None = None,
+        sample_strategy: str | None = None,
+        per_group: int | None = None,
         alert_url: str | None = None,
         fail_rate_threshold: float | None = None,
         min_results: int | None = None,
@@ -34,6 +36,14 @@ class OnlineEvalScheduler:
         )
         self.include_llm = (
             include_llm if include_llm is not None else settings.ONLINE_EVAL_INCLUDE_LLM
+        )
+        self.sample_strategy = (
+            sample_strategy
+            if sample_strategy is not None
+            else settings.ONLINE_EVAL_SAMPLE_STRATEGY
+        )
+        self.per_group = (
+            per_group if per_group is not None else settings.ONLINE_EVAL_PER_GROUP
         )
         self.alert_url = alert_url if alert_url is not None else settings.ALERT_WEBHOOK_URL
         self.fail_rate_threshold = (
@@ -102,7 +112,11 @@ class OnlineEvalScheduler:
 
         async with AsyncSessionLocal() as session:
             runs = await online_eval_service.evaluate_pending_runs(
-                session, limit=self.batch_limit, specs=specs
+                session,
+                limit=self.batch_limit,
+                specs=specs,
+                strategy=self.sample_strategy,
+                per_group=self.per_group,
             )
             summary = await online_eval_service.summarize_online(
                 session, since=window_start

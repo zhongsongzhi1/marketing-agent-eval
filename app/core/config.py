@@ -49,6 +49,8 @@ class Settings(BaseSettings):
     ONLINE_EVAL_INTERVAL_SECONDS: float = 300.0
     ONLINE_EVAL_BATCH_LIMIT: int = 20
     ONLINE_EVAL_INCLUDE_LLM: bool = True
+    ONLINE_EVAL_SAMPLE_STRATEGY: str = "recent"
+    ONLINE_EVAL_PER_GROUP: int = 5
 
     # 线上质量告警：时间窗内通过率低于阈值时推送 Webhook（飞书自定义机器人格式）
     ALERT_WEBHOOK_URL: str | None = None

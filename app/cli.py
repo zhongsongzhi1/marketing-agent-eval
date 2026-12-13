@@ -75,6 +75,7 @@ def build_parser() -> argparse.ArgumentParser:
     online.add_argument("--since", help="只处理该时间点之后的运行，ISO8601")
     online.add_argument("--until", help="只统计该时间点之前的运行，ISO8601")
     online.add_argument("--evaluator-version", default="ONLINE-E1", help="线上评测器版本")
+    online.add_argument("--strategy", choices=["recent", "stratified"], default="recent", help="抽样策略")
     online.add_argument("--no-llm", action="store_true", help="只跑规则指标，不调用 LLM Judge")
     online.add_argument("--retry-errors", action="store_true", help="重跑上次 ERROR 的指标")
     online.add_argument("--promote-issues", action="store_true", help="把失败结果沉淀成问题")
@@ -397,6 +398,7 @@ async def run_online(args) -> int:
             specs=specs,
             evaluator_version=args.evaluator_version,
             retry_errors=args.retry_errors,
+            strategy=args.strategy,
         )
         try:
             summary = await online_eval_service.summarize_online(

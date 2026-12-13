@@ -48,6 +48,8 @@ class BatchEvaluateRequest(BaseModel):
     evaluator_version: str = online_eval_service.DEFAULT_EVALUATOR_VERSION
     include_llm: bool = True
     retry_errors: bool = False
+    strategy: str = Field(default="recent", pattern="^(recent|stratified)$")
+    per_group: int = Field(default=5, ge=1)
 
 
 class RunResultItem(BaseModel):
@@ -199,6 +201,8 @@ async def evaluate_pending_runs(
         specs=specs,
         evaluator_version=payload.evaluator_version,
         retry_errors=payload.retry_errors,
+        strategy=payload.strategy,
+        per_group=payload.per_group,
     )
     return [RunEvaluationItem(**item) for item in summaries]
 
@@ -233,6 +237,8 @@ async def scheduler_status():
         "interval_seconds": online_eval_scheduler.interval_seconds,
         "batch_limit": online_eval_scheduler.batch_limit,
         "include_llm": online_eval_scheduler.include_llm,
+        "sample_strategy": online_eval_scheduler.sample_strategy,
+        "per_group": online_eval_scheduler.per_group,
         "alert_configured": bool(online_eval_scheduler.alert_url),
         "fail_rate_threshold": online_eval_scheduler.fail_rate_threshold,
         "last_run": online_eval_scheduler.last_run,

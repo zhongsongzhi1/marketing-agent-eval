@@ -13,6 +13,9 @@ from app.evaluation import llm_judge
 from app.evaluation.llm_judge import JudgeVerdict
 from app.main import app
 
+import app.services.online_eval_service as online_eval_service
+from app.services.online_eval_service import sample_pending_runs
+
 
 class FakeJudge:
     def __init__(self, verdict=None, error=None):
@@ -282,3 +285,53 @@ async def test_cli_online_evaluates_pending_runs(client, monkeypatch, capsys):
     assert payload["summary"]["dimension"] == "product_code"
     assert payload["summary"]["dimensions"]
     assert payload["issues_created"] >= 0
+
+
+async def test_stratified_sampling_covers_every_product(client, monkeypatch, capsys):
+    _passing_judge(monkeypatch)
+    codes = []
+    for index, product in enumerate(["P-A", "P-A", "P-A", "P-B", "P-B", "P-C"]):
+        run_code = f"ONLINE-SAMPLE-{uuid.uuid4().hex[:8]}-{index}"
+        resp = await client.post(
+            "/online/runs",
+            json={
+                "run_code": run_code,
+                "input_data": {"product_code": product, "channel": f"CH-{index}"},
+                "output_data": {"draft": "装修贷款年化 3.6%"},
+            },
+        )
+        assert resp.status_code == 201
+        codes.append(run_code)
+
+    async with AsyncSessionLocal() as session:
+        runs = await sample_pending_runs(
+            session, limit=3, strategy="stratified", dimensions=("product_code",), per_group=1
+        )
+        assert {run.input_data["product_code"] for run in runs} == {"P-A", "P-B", "P-C"}
+        with pytest.raises(online_eval_service.OnlineEvalError):
+            await sample_pending_runs(
+                session, limit=3, strategy="stratified", per_group=0
+            )
+
+    resp = await client.post(
+        "/online/evaluate",
+        json={"limit": 2, "include_llm": False, "strategy": "stratified", "per_group": 1},
+    )
+    assert resp.status_code == 200 and len(resp.json()) == 2 and {
+        item["run_code"] for item in resp.json()
+    } <= set(codes)
+    assert (
+        await client.post(
+            "/online/evaluate", json={"limit": 2, "strategy": "random"}
+        )
+    ).status_code == 422
+    scheduler = (await client.get("/online/scheduler")).json()
+    assert scheduler["sample_strategy"] in ("recent", "stratified")
+    assert scheduler["per_group"] >= 1
+    assert (
+        await async_main(
+            ["online", "--limit", "1", "--strategy", "stratified", "--no-llm", "--json"]
+        )
+        == EXIT_PASSED
+    )
+    assert json.loads(capsys.readouterr().out.strip().splitlines()[-1])["evaluated"] >= 0
