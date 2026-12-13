@@ -111,6 +111,14 @@ def build_parser() -> argparse.ArgumentParser:
     case_from_issue.add_argument("--issue-id", type=int, required=True)
     case_from_issue.add_argument("--case-code")
     case_from_issue.add_argument("--json", action="store_true")
+
+    import_cases = sub.add_parser("import-cases", help="从 JSON 文件批量导入用例")
+    import_cases.add_argument("--file", required=True, help='JSON 数组或 {"cases": [...]}')
+    import_cases.add_argument("--json", action="store_true", help="只输出 JSON 结论")
+
+    approve = sub.add_parser("approve-case", help="审核单个用例版本")
+    approve.add_argument("--case-version-id", type=int, required=True)
+    approve.add_argument("--status", required=True, choices=["APPROVED", "REJECTED"])
     return parser
 
 
@@ -594,6 +602,50 @@ async def run_case_from_issue(args) -> int:
     return EXIT_PASSED
 
 
+async def run_import_cases(args) -> int:
+    from pathlib import Path
+
+    from app.services import case_import_service
+
+    try:
+        raw = json.loads(Path(args.file).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        print(f"[import-cases] cannot read {args.file}: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+    payloads = raw.get("cases") if isinstance(raw, dict) else raw
+    if not isinstance(payloads, list):
+        print('[import-cases] JSON must be a list or {"cases": [...]}', file=sys.stderr)
+        return EXIT_ERROR
+    async with AsyncSessionLocal() as session:
+        result = await case_import_service.import_cases(session, payloads, created_by="cli")
+        await session.commit()
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False))
+    else:
+        print(f"[import-cases] created={len(result['created'])} skipped={len(result['skipped'])} "
+              f"failed={len(result['failed'])}")
+        for item in result["failed"]:
+            print(f"  FAILED {item['case_code']} :: {item['error']}")
+    if result["failed"] and not result["created"]:
+        return EXIT_ERROR
+    return EXIT_PASSED
+
+
+async def run_approve_case(args) -> int:
+    from app.services import case_service
+
+    async with AsyncSessionLocal() as session:
+        try:
+            version = await case_service.set_approval_status(session, args.case_version_id, args.status)
+            await session.commit()
+        except (case_service.CaseNotFoundError, case_service.ApprovalTransitionError) as exc:
+            await session.rollback()
+            print(f"[approve-case] {exc}", file=sys.stderr)
+            return EXIT_ERROR
+    print(f"[approve-case] case_version={version.id} status={version.approval_status}")
+    return EXIT_PASSED
+
+
 async def async_main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
@@ -615,6 +667,10 @@ async def async_main(argv: list[str] | None = None) -> int:
             return await run_diagnose(args)
         if args.command == "case-from-issue":
             return await run_case_from_issue(args)
+        if args.command == "import-cases":
+            return await run_import_cases(args)
+        if args.command == "approve-case":
+            return await run_approve_case(args)
         return EXIT_ERROR
     finally:
         await execution_worker_pool.stop()
