@@ -2,7 +2,9 @@
 
 import logging
 import time
+import uuid
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -180,3 +182,7 @@ async def check_and_record(
         logger.exception("guard evaluate failed", extra={"run_code": run_code})
         return decision, agent_run, []
     return decision, agent_run, results
+
+
+def generate_run_code() -> str:
+    return f"ONLINE-GUARD-{datetime.now(timezone.utc):%Y%m%d%H%M%S}-{uuid.uuid4().hex[:6]}"

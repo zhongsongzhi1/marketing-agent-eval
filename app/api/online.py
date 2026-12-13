@@ -1,17 +1,18 @@
 """线上流量评测接口：回传线上运行、抽样评测、线上质量基线、问题沉淀。"""
 
+from dataclasses import asdict
 from datetime import datetime
 from decimal import Decimal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import HTMLResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
 from app.reporting.online_html import render_online_report_html
 from app.schemas.run import AgentRunRead, EvalResultRead
-from app.services import online_eval_service, report_service
+from app.services import guard_service, online_eval_service, report_service
 from app.services.online_eval_service import (
     AgentRunNotFoundError,
     OnlineEvalError,
@@ -104,6 +105,20 @@ class OnlineSummary(BaseModel):
 class PromoteIssuesRead(BaseModel):
     created: list[str]
     skipped: int
+
+
+class GuardCheckRequest(BaseModel):
+    text: str = Field(min_length=1, description="待检查文案")
+    channel: str | None = None
+    run_code: str | None = Field(default=None, max_length=64)
+    persist: bool = False
+
+    @field_validator("text")
+    @classmethod
+    def _not_blank(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("text 不能为空")
+        return value
 
 
 router = APIRouter(prefix="/online", tags=["Online"])
@@ -264,3 +279,33 @@ async def promote_online_issues(
     return PromoteIssuesRead(
         created=[issue.issue_code for issue in issues], skipped=skipped
     )
+
+
+@router.post("/guard")
+async def guard_check(payload: GuardCheckRequest, db: AsyncSession = Depends(get_db)):
+    """同步规则闸门：合规与渠道长度，默认只返回结论不落库。"""
+
+    run_code = (
+        (payload.run_code or guard_service.generate_run_code())
+        if payload.persist
+        else None
+    )
+    try:
+        decision, agent_run, _results = await guard_service.check_and_record(
+            db, payload.text, channel=payload.channel, run_code=run_code
+        )
+        await db.commit()
+    except guard_service.GuardPersistError as exc:
+        await db.rollback()
+        raise HTTPException(status_code=500, detail=str(exc))
+    return {
+        **asdict(decision),
+        "agent_run_id": agent_run.id if agent_run is not None else None,
+    }
+
+
+@router.get("/guard/config")
+async def get_guard_config():
+    """闸门当前配置：只暴露阈值与词表数量，不返回完整禁用词。"""
+
+    return guard_service.guard_config()
