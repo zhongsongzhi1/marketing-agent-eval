@@ -34,3 +34,25 @@ async def test_import_batch_isolation_and_skip() -> None:
         async with AsyncSessionLocal() as s:
             await s.execute(text("delete from eval_case where case_code like 'IMPORT-%'"))
             await s.commit()
+
+
+async def test_import_reports_foreign_key_violation_and_keeps_batch() -> None:
+    suffix = uuid.uuid4().hex[:6]
+    broken, good = f"IMPORT-{suffix}-FK", f"IMPORT-{suffix}-OK"
+    base = {"case_name": "外键用例", "category": "CONTENT_QUALITY",
+            "input_data": {"channel": "SMS"}}
+    try:
+        async with AsyncSessionLocal() as s:
+            result = await case_import_service.import_cases(
+                s, [{**base, "case_code": broken, "product_snapshot_id": 2147483600},
+                    {**base, "case_code": good}])
+            await s.commit()
+            assert [i["case_code"] for i in result["created"]] == [good]
+            assert [i["index"] for i in result["failed"]] == [0]
+            error = result["failed"][0]["error"]
+            assert error.startswith("database constraint violation")
+            assert "case_code already exists" != error
+    finally:
+        async with AsyncSessionLocal() as s:
+            await s.execute(text("delete from eval_case where case_code like 'IMPORT-%'"))
+            await s.commit()

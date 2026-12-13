@@ -3,7 +3,7 @@
 import uuid
 
 from sqlalchemy import select
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import DataError, IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import AgentRun, EvalCase, EvalCaseTag, EvalCaseVersion
@@ -119,12 +119,26 @@ async def import_cases(
                 for tag in item["tags"]:
                     session.add(EvalCaseTag(case_id=case.id, tag=tag))
                 await session.flush()
-        except IntegrityError:
+        except IntegrityError as exc:
+            detail = str(exc.orig)
             failed.append(
                 {
                     "index": index,
                     "case_code": case_code,
-                    "error": "case_code already exists",
+                    "error": (
+                        "case_code already exists"
+                        if "case_code" in detail
+                        else f"database constraint violation: {exc.orig}"
+                    ),
+                }
+            )
+            continue
+        except DataError as exc:
+            failed.append(
+                {
+                    "index": index,
+                    "case_code": case_code,
+                    "error": f"invalid field value: {exc.orig}",
                 }
             )
             continue
@@ -162,19 +176,25 @@ async def create_candidate_case_from_run(
     ):
         raise CandidateCaseExistsError(f"case_code {code} already exists")
 
-    case = await case_service.create_case(
-        session,
-        case_code=code,
-        case_name=case_name or f"线上候选 {run.run_code}",
-        category=category,
-    )
-    version = await case_service.create_version(
-        session,
-        case.id,
-        input_data=run.input_data,
-        expected_behavior={"output_data": run.output_data} if run.output_data else None,
-        product_snapshot_id=run.product_snapshot_id,
-        source="GENERATED",
-        approval_status="PENDING",
-    )
+    try:
+        async with session.begin_nested():
+            case = await case_service.create_case(
+                session,
+                case_code=code,
+                case_name=case_name or f"线上候选 {run.run_code}",
+                category=category,
+            )
+            version = await case_service.create_version(
+                session,
+                case.id,
+                input_data=run.input_data,
+                expected_behavior=(
+                    {"output_data": run.output_data} if run.output_data else None
+                ),
+                product_snapshot_id=run.product_snapshot_id,
+                source="GENERATED",
+                approval_status="PENDING",
+            )
+    except IntegrityError as exc:
+        raise CandidateCaseExistsError(f"case_code {code} already exists") from exc
     return case, version
