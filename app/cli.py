@@ -92,6 +92,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="报告中追加维度切片，如 product_code / channel / target_persona",
     )
     online_report.add_argument("--out", help="输出文件路径，默认 reports/online-report.html")
+
+    replay = sub.add_parser("replay", help="按源运行重跑 Agent 并复评")
+    replay.add_argument("--run-id", type=int, required=True, help="源 agent_run id")
+    replay.add_argument("--json", action="store_true", help="只输出 JSON 结论")
+
+    reproduce = sub.add_parser("reproduce", help="只重跑评测器核对历史结果")
+    reproduce.add_argument("--run-id", type=int, required=True, help="agent_run id")
+    reproduce.add_argument("--evaluator-version", help="只比对指定评测器版本的结果")
+    reproduce.add_argument("--json", action="store_true", help="只输出 JSON 结论")
     return parser
 
 
@@ -472,6 +481,54 @@ async def run_online_report(args) -> int:
     return EXIT_PASSED
 
 
+async def run_replay(args) -> int:
+    from app.services import replay_service
+
+    async with AsyncSessionLocal() as session:
+        try:
+            agent_run, results = await replay_service.replay_agent_run(session, args.run_id, get_agent_runner())
+        except replay_service.ReplayError as exc:
+            print(f"[replay] {exc}", file=sys.stderr)
+            return EXIT_ERROR
+        await session.commit()
+        payload = {
+            "source_run_id": args.run_id,
+            "agent_run_id": agent_run.id,
+            "run_code": agent_run.run_code,
+            "status": agent_run.status,
+            "ledger_hash": agent_run.ledger_hash,
+            "results": [
+                {"metric_name": item.metric_name, "status": item.status, "score": str(item.score) if item.score is not None else None}
+                for item in results
+            ],
+        }
+    if args.json:
+        print(json.dumps(payload, ensure_ascii=False))
+    else:
+        print(f"[replay] run={payload['run_code']} status={payload['status']} ledger={payload['ledger_hash']}")
+        for item in payload["results"]:
+            print(f"  {item['metric_name']}: {item['status']} ({item['score']})")
+    return EXIT_PASSED
+
+
+async def run_reproduce(args) -> int:
+    from app.services import replay_service
+
+    async with AsyncSessionLocal() as session:
+        try:
+            report = await replay_service.reproduce_results(session, args.run_id, evaluator_version=args.evaluator_version)
+        except replay_service.ReplayError as exc:
+            print(f"[reproduce] {exc}", file=sys.stderr)
+            return EXIT_ERROR
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False))
+    else:
+        print(f"[reproduce] run={report['agent_run_id']} consistent={report['consistent']}")
+        for item in report["items"]:
+            print(f"  {item['metric_name']}: stored={item['stored_status']} reproduced={item['reproduced_status']} same={item['same']}")
+    return EXIT_PASSED if report["consistent"] else EXIT_ERROR
+
+
 async def async_main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
@@ -485,6 +542,10 @@ async def async_main(argv: list[str] | None = None) -> int:
             return await run_online(args)
         if args.command == "online-report":
             return await run_online_report(args)
+        if args.command == "replay":
+            return await run_replay(args)
+        if args.command == "reproduce":
+            return await run_reproduce(args)
         return EXIT_ERROR
     finally:
         await execution_worker_pool.stop()

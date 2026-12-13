@@ -10,6 +10,7 @@ class AgentRunRead(BaseModel):
     id: int
     run_code: str
     case_run_id: int | None
+    source_run_id: int | None = None
     run_mode: str
     status: str
     agent_version: str | None

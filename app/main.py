@@ -10,6 +10,7 @@ from app.api.execution import system_router as execution_system_router
 from app.api.health import router as health_router
 from app.api.issues import router as issue_router
 from app.api.online import router as online_router
+from app.api.replays import router as replay_router
 from app.api.reports import router as report_router
 from app.api.tasks import router as task_router
 from app.api.trends import router as trend_router
@@ -64,6 +65,7 @@ app.include_router(change_router)
 app.include_router(trend_router)
 app.include_router(report_router)
 app.include_router(online_router)
+app.include_router(replay_router)
 
 
 @app.get("/")
