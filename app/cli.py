@@ -558,6 +558,8 @@ async def run_diagnose(args) -> int:
 
 
 async def run_case_from_issue(args) -> int:
+    from sqlalchemy.exc import IntegrityError
+
     from app.services import case_service, diagnosis_service
 
     async with AsyncSessionLocal() as session:
@@ -569,6 +571,9 @@ async def run_case_from_issue(args) -> int:
             await session.commit()
         except (issue_service.IssueServiceError, diagnosis_service.DiagnosisError) as exc:
             print(f"[case-from-issue] {exc}", file=sys.stderr)
+            return EXIT_ERROR
+        except IntegrityError:
+            print("[case-from-issue] case_code already exists", file=sys.stderr)
             return EXIT_ERROR
         payload = {
             "issue_id": args.issue_id,

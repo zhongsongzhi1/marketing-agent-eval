@@ -13,7 +13,7 @@ from app.models import (
     EvalProductSnapshot,
     EvalResult,
 )
-from app.services import diagnosis_service
+from app.services import diagnosis_service, transcript_service
 
 
 async def _cleanup() -> None:
@@ -127,6 +127,23 @@ async def test_rule_diagnosis_and_llm_refinement(monkeypatch) -> None:
         async with AsyncSessionLocal() as session:
             broken = await diagnosis_service.diagnose_issue(session, high_id)
         assert broken["analysis_method"] == "RULE" and broken["candidates"] == fallback["candidates"]
+    finally:
+        await _cleanup()
+
+
+async def test_event_ledger_failure_degrades_without_poisoning_transaction(monkeypatch) -> None:
+    issue_id = await _seed()
+
+    async def broken_list_events(session, agent_run_id, **kwargs):
+        await session.execute(text("select * from agent_event_missing_table"))
+
+    monkeypatch.setattr(transcript_service, "list_events", broken_list_events)
+    try:
+        async with AsyncSessionLocal() as session:
+            report = await diagnosis_service.diagnose_issue(session, issue_id, use_llm=False)
+            await session.commit()
+        assert report["analysis_id"] is not None and report["candidates"]
+        assert report["evidence_count"] >= 2
     finally:
         await _cleanup()
 

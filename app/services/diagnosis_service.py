@@ -118,9 +118,9 @@ def _rule_candidates(issue, results, run, snapshot, events) -> list[dict]:
 
 
 def _high_risk(issue: EvalIssue, candidates: list[dict]) -> bool:
+    # 评测器自身可能误判，出现 EVALUATOR_ERROR 时不允许自动确认根因
     return issue.severity in HIGH_SEVERITIES or any(
-        item["cause"] == "EVALUATOR_ERROR" and item["confidence"] < 0.6
-        for item in candidates
+        item["cause"] == "EVALUATOR_ERROR" for item in candidates
     )
 
 
@@ -179,7 +179,8 @@ async def _load_events(session: AsyncSession, agent_run_id: int | None) -> list:
     except ImportError:
         return []
     try:
-        return await transcript_service.list_events(session, agent_run_id)
+        async with session.begin_nested():  # SAVEPOINT：读失败只回滚保存点，不污染外层事务
+            return await transcript_service.list_events(session, agent_run_id)
     except Exception:  # noqa: BLE001 事件表未迁移或读取失败时降级为无事件归因
         return []
 
