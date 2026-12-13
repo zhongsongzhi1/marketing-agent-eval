@@ -2,8 +2,9 @@
 
 from datetime import datetime
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agent.runner import AgentRunner, get_agent_runner
@@ -16,7 +17,7 @@ router = APIRouter(prefix="/runs", tags=["Replay"])
 
 
 class AgentEventCreate(BaseModel):
-    event_type: str = Field(max_length=32)
+    event_type: str = Field(min_length=1, max_length=32)
     payload: dict = Field(default_factory=dict)
     node_name: str | None = Field(default=None, max_length=128)
     tool_name: str | None = Field(default=None, max_length=128)
@@ -41,10 +42,20 @@ class ReplayRequest(BaseModel):
     config: dict | None = None
 
 
+class TranscriptRead(BaseModel):
+    agent_run: AgentRunRead
+    events: list[dict]
+    ledger_hash: str | None
+
+
 @router.get("/{agent_run_id}/events", response_model=list[AgentEventRead])
-async def list_run_events(agent_run_id: int, db: AsyncSession = Depends(get_db)):
+async def list_run_events(
+    agent_run_id: int,
+    limit: int = Query(default=500, ge=1, le=2000),
+    db: AsyncSession = Depends(get_db),
+):
     try:
-        return await transcript_service.list_events(db, agent_run_id)
+        return await transcript_service.list_events(db, agent_run_id, limit=limit)
     except transcript_service.AgentRunNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
 
@@ -61,10 +72,14 @@ async def append_run_event(agent_run_id: int, payload: AgentEventCreate, db: Asy
     except transcript_service.TranscriptError as exc:
         await db.rollback()
         raise HTTPException(status_code=400, detail=str(exc))
+    except IntegrityError:
+        # 并发上报命中 (agent_run_id, sequence) 唯一约束，交由调用方重试
+        await db.rollback()
+        raise HTTPException(status_code=409, detail="concurrent event append, retry")
     return event
 
 
-@router.get("/{agent_run_id}/transcript")
+@router.get("/{agent_run_id}/transcript", response_model=TranscriptRead)
 async def get_run_transcript(agent_run_id: int, db: AsyncSession = Depends(get_db)):
     agent_run = await db.get(AgentRun, agent_run_id)
     if agent_run is None:
@@ -73,7 +88,9 @@ async def get_run_transcript(agent_run_id: int, db: AsyncSession = Depends(get_d
     return {
         "agent_run": AgentRunRead.model_validate(agent_run),
         "ledger_hash": agent_run.ledger_hash,
-        "events": [AgentEventRead.model_validate(event) for event in events],
+        "events": [
+            AgentEventRead.model_validate(event).model_dump() for event in events
+        ],
     }
 
 

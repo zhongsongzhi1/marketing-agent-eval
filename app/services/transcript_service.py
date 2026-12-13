@@ -70,14 +70,19 @@ async def append_event(
     return event
 
 
-async def list_events(session: AsyncSession, agent_run_id: int) -> list[AgentEvent]:
+async def list_events(
+    session: AsyncSession, agent_run_id: int, *, limit: int | None = None
+) -> list[AgentEvent]:
     if await session.get(AgentRun, agent_run_id) is None:
         raise AgentRunNotFoundError(f"agent run {agent_run_id} not found")
-    result = await session.execute(
+    statement = (
         select(AgentEvent)
         .where(AgentEvent.agent_run_id == agent_run_id)
         .order_by(AgentEvent.sequence)
     )
+    if limit is not None:
+        statement = statement.limit(limit)
+    result = await session.execute(statement)
     return list(result.scalars().all())
 
 

@@ -508,7 +508,7 @@ async def run_replay(args) -> int:
         print(f"[replay] run={payload['run_code']} status={payload['status']} ledger={payload['ledger_hash']}")
         for item in payload["results"]:
             print(f"  {item['metric_name']}: {item['status']} ({item['score']})")
-    return EXIT_PASSED
+    return EXIT_PASSED if payload["status"] == "SUCCESS" else EXIT_ERROR
 
 
 async def run_reproduce(args) -> int:
