@@ -169,9 +169,13 @@ async def check_and_record(
         raise GuardPersistError(f"guard persist failed for {run_code}: {exc}") from exc
 
     try:
-        results = await online_eval_service.evaluate_agent_run(
-            session, agent_run.id, specs=rule_specs()
-        )
+        # SAVEPOINT 隔离：评测若因 DB 层错误失败（如 flush 异常），只回滚到保存点，
+        # 避免 session 进入 aborted 状态导致调用方后续 commit 抛 PendingRollbackError；
+        # 已落库的运行记录保留，闸门降级承诺才成立。
+        async with session.begin_nested():
+            results = await online_eval_service.evaluate_agent_run(
+                session, agent_run.id, specs=rule_specs()
+            )
     except Exception:  # noqa: BLE001  评测失败不影响闸门结论，运行记录已落库
         logger.exception("guard evaluate failed", extra={"run_code": run_code})
         return decision, agent_run, []

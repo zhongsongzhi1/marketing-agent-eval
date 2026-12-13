@@ -162,3 +162,25 @@ async def test_never_raises_and_skips_db_without_run_code(monkeypatch):
             )
     finally:
         await _cleanup()
+
+
+async def test_ingest_failure_raises_guard_persist_error(monkeypatch):
+    async def _boom(*args, **kwargs):
+        raise RuntimeError("ingest down")
+
+    monkeypatch.setattr(guard_service.online_eval_service, "ingest_agent_run", _boom)
+    run_code = f"ONLINE-GUARD-{uuid.uuid4().hex[:8]}"
+    try:
+        async with AsyncSessionLocal() as session:
+            raised = False
+            try:
+                await guard_service.check_and_record(
+                    session, BLOCKED_TEXT, channel="WeChat", run_code=run_code
+                )
+            except guard_service.GuardPersistError:
+                raised = True
+            assert raised is True
+            await session.rollback()
+            assert await session.scalar(text("select 1")) == 1
+    finally:
+        await _cleanup()
