@@ -122,6 +122,10 @@ def build_parser() -> argparse.ArgumentParser:
     approve = sub.add_parser("approve-case", help="审核单个用例版本")
     approve.add_argument("--case-version-id", type=int, required=True)
     approve.add_argument("--status", required=True, choices=["APPROVED", "REJECTED"])
+
+    dashboard = sub.add_parser("dashboard", help="生成评测看板 HTML")
+    dashboard.add_argument("--days", type=int, default=7, help="统计时间窗天数")
+    dashboard.add_argument("--out", help="输出文件路径，默认 reports/dashboard.html")
     return parser
 
 
@@ -649,6 +653,20 @@ async def run_import_cases(args) -> int:
     return EXIT_PASSED
 
 
+async def run_dashboard(args) -> int:
+    from pathlib import Path
+    from app.reporting.dashboard_html import render_dashboard_html
+    from app.services import dashboard_service
+
+    async with AsyncSessionLocal() as session:
+        report = await dashboard_service.build_dashboard(session, days=args.days)
+    out_path = Path(args.out or "reports/dashboard.html")
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(render_dashboard_html(report), encoding="utf-8")
+    print(f"[dashboard] {out_path.resolve()}")
+    return EXIT_PASSED
+
+
 async def run_approve_case(args) -> int:
     from app.services import case_service
 
@@ -689,6 +707,8 @@ async def async_main(argv: list[str] | None = None) -> int:
             return await run_import_cases(args)
         if args.command == "approve-case":
             return await run_approve_case(args)
+        if args.command == "dashboard":
+            return await run_dashboard(args)
         return EXIT_ERROR
     finally:
         await execution_worker_pool.stop()

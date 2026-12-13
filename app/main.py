@@ -5,6 +5,7 @@ from fastapi import FastAPI
 from app.api.cases import router as case_router
 from app.api.cases import version_router as case_version_router
 from app.api.changes import router as change_router
+from app.api.dashboard import router as dashboard_router
 from app.api.datasets import router as dataset_router
 from app.api.execution import router as execution_router
 from app.api.execution import system_router as execution_system_router
@@ -68,6 +69,7 @@ app.include_router(issue_router)
 app.include_router(change_router)
 app.include_router(trend_router)
 app.include_router(report_router)
+app.include_router(dashboard_router)
 app.include_router(online_router)
 app.include_router(replay_router)
 
