@@ -12,7 +12,14 @@ from app.models import (
     EvalCaseVersion,
     EvalResult,
 )
-from app.services import dataset_service, issue_service, report_service, task_service, trend_service
+from app.services import (
+    dataset_service,
+    execution_service,
+    issue_service,
+    report_service,
+    task_service,
+    trend_service,
+)
 
 TASK_FILTER = "select id from eval_task where task_code like 'REPLAY-AGG-%'"
 CASE_RUNS = f"select id from eval_case_run where task_id in ({TASK_FILTER})"
@@ -266,5 +273,28 @@ async def test_report_keeps_offline_results_without_agent_run() -> None:
             assert "content_quality" in {
                 item["metric_name"] for item in report["cases"][0]["results"]
             }
+    finally:
+        await _cleanup()
+
+
+async def test_list_case_run_results_excludes_replay_results() -> None:
+    """同一 case_run 同时存在原始 PASS 与回放 FAIL 时，结果查询只返回原始结果。"""
+
+    suffix = uuid.uuid4().hex[:8]
+    dataset_version_id = await _make_dataset_version(suffix)
+    try:
+        task_id, case_run_id, source_run_id = await _make_task(
+            suffix, "list", dataset_version_id
+        )
+        await _add_replay_failure(f"{suffix}-list", case_run_id, source_run_id)
+
+        async with AsyncSessionLocal() as session:
+            results = await execution_service.list_case_run_results(
+                session, task_id, case_run_id
+            )
+            assert len(results) == 1
+            assert results[0].agent_run_id == source_run_id
+            assert results[0].metric_name == "marketing_compliance"
+            assert results[0].status == "PASS"
     finally:
         await _cleanup()

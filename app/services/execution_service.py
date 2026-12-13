@@ -231,7 +231,9 @@ async def list_case_run_results(
     if case_run is None or case_run.task_id != task_id:
         raise ExecutionNotFoundError(f"case run {case_run_id} not found in task {task_id}")
     result = await session.execute(
-        select(EvalResult).where(EvalResult.case_run_id == case_run_id).order_by(EvalResult.id)
+        select(EvalResult)
+        .where(EvalResult.case_run_id == case_run_id, _exclude_replay_results())
+        .order_by(EvalResult.id)
     )
     return list(result.scalars().all())
 
