@@ -53,7 +53,7 @@ def evaluate_gate(passed_cases: int, failed_cases: int, total_cases: int, config
         return GATE_BLOCKED
     if "ERROR" in gate["block_on"] and inconclusive > 0:
         return GATE_BLOCKED
-    if gate["min_pass_rate"] is not None and passed_cases / total_cases <= gate["min_pass_rate"]:
+    if gate["min_pass_rate"] is not None and passed_cases / total_cases < gate["min_pass_rate"]:
         return GATE_BLOCKED
     return GATE_PASSED
 

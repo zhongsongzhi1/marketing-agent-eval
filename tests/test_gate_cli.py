@@ -196,7 +196,7 @@ def test_evaluate_gate_unit():
     assert evaluate_gate(0, 0, 1, None) is None and evaluate_gate(1, 0, 1, None) == "PASSED"
     assert evaluate_gate(9, 1, 10, None) == "BLOCKED"
     assert evaluate_gate(19, 1, 20, {"min_pass_rate": 0.9, "max_failed_cases": 1}) == "PASSED"
-    assert evaluate_gate(19, 1, 20, {"min_pass_rate": 0.95, "max_failed_cases": 1}) == "BLOCKED"
+    assert evaluate_gate(19, 1, 20, {"min_pass_rate": 0.95, "max_failed_cases": 1}) == "PASSED"
     assert evaluate_gate(19, 0, 20, {"block_on": ["FAIL", "ERROR"]}) == "BLOCKED"
     for bad in ({"min_pass_rate": 1.5}, {"max_failed_cases": -1}, {"block_on": []}):
         with pytest.raises(InvalidTaskStateError):
