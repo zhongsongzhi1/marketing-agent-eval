@@ -56,6 +56,12 @@ class Settings(BaseSettings):
     ALERT_MIN_RESULTS: int = 10
     ALERT_WINDOW_MINUTES: int = 60
 
+    # 线上实时质量闸门：同步规则检查（禁用词 + 渠道长度），不调用 LLM
+    GUARD_ENABLED: bool = True
+    GUARD_BLOCK_RISK_LEVEL: str = "HIGH"
+    GUARD_REVIEW_CHANNEL_MAX_CHARS: int = 70
+    GUARD_FORBIDDEN_WORDS: str | None = None  # 逗号分隔，空则用 DEFAULT_FORBIDDEN_WORDS
+
     model_config = SettingsConfigDict(
         env_file=".env",
         env_file_encoding="utf-8",
