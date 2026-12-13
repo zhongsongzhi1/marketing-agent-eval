@@ -3,6 +3,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 
 from app.api.cases import router as case_router
+from app.api.cases import version_router as case_version_router
 from app.api.changes import router as change_router
 from app.api.datasets import router as dataset_router
 from app.api.execution import router as execution_router
@@ -12,6 +13,7 @@ from app.api.issues import router as issue_router
 from app.api.online import router as online_router
 from app.api.replays import router as replay_router
 from app.api.reports import router as report_router
+from app.api.run_cases import router as run_case_router
 from app.api.tasks import router as task_router
 from app.api.trends import router as trend_router
 from app.core.config import settings
@@ -57,6 +59,8 @@ app.add_middleware(RequestLoggingMiddleware)
 app.include_router(health_router, tags=["Health"])
 app.include_router(dataset_router)
 app.include_router(case_router)
+app.include_router(case_version_router)
+app.include_router(run_case_router)
 app.include_router(task_router)
 app.include_router(execution_router)
 app.include_router(execution_system_router)
