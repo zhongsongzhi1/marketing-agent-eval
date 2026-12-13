@@ -1,5 +1,6 @@
 """单条用例执行：调用 AgentRunner -> 写 agent_run -> 跑规则评测器 -> 写 eval_result。"""
 
+import logging
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -20,6 +21,8 @@ from app.models import (
 from app.services import transcript_service
 
 COPY_TEXT_KEYS = ("draft", "copy", "text", "sms", "content")
+
+logger = logging.getLogger(__name__)
 
 
 class ExecutionError(ValueError):
@@ -106,16 +109,19 @@ async def execute_case_run(
     session.add(agent_run)
     await session.flush()
 
-    await transcript_service.append_event(
-        session,
-        agent_run.id,
-        "INPUT",
-        {
-            "input_data": case_run.input_data or {},
-            "product_data": product_data,
-            "config": task.config_snapshot or {},
-        },
-    )
+    try:
+        await transcript_service.append_event(
+            session,
+            agent_run.id,
+            "INPUT",
+            {
+                "input_data": case_run.input_data or {},
+                "product_data": product_data,
+                "config": task.config_snapshot or {},
+            },
+        )
+    except Exception:  # noqa: BLE001  账本写入失败不能阻断评测执行
+        logger.warning("append INPUT event failed for agent run %s", agent_run.id, exc_info=True)
 
     try:
         run_result = await runner.run(
@@ -130,17 +136,22 @@ async def execute_case_run(
         agent_run.completed_at = completed_at
         agent_run.duration_ms = _duration_ms(started_at, completed_at)
 
-        await transcript_service.append_event(
-            session, agent_run.id, "ERROR", {"error": str(exc)}
-        )
-        await transcript_service.finalize_ledger(session, agent_run.id)
-
         case_run.run_status = "FAILED"
         case_run.error_code = "AGENT_EXECUTION_ERROR"
         case_run.error_message = str(exc)
         case_run.completed_at = completed_at
         case_run.duration_ms = _duration_ms(started_at, completed_at)
         await session.flush()
+
+        try:
+            await transcript_service.append_event(
+                session, agent_run.id, "ERROR", {"error": str(exc)}
+            )
+            await transcript_service.finalize_ledger(session, agent_run.id)
+        except Exception:  # noqa: BLE001  账本故障不覆盖原始异常与 FAILED 状态
+            logger.warning(
+                "append ERROR event failed for agent run %s", agent_run.id, exc_info=True
+            )
         return case_run, agent_run, []
 
     completed_at = datetime.now(timezone.utc)
@@ -151,17 +162,20 @@ async def execute_case_run(
     agent_run.completed_at = completed_at
     agent_run.duration_ms = _duration_ms(started_at, completed_at)
 
-    await transcript_service.append_event(
-        session,
-        agent_run.id,
-        "OUTPUT",
-        {
-            "output_data": run_result.output_data,
-            "trace_id": run_result.trace_id,
-            "token_usage": run_result.token_usage,
-        },
-    )
-    await transcript_service.finalize_ledger(session, agent_run.id)
+    try:
+        await transcript_service.append_event(
+            session,
+            agent_run.id,
+            "OUTPUT",
+            {
+                "output_data": run_result.output_data,
+                "trace_id": run_result.trace_id,
+                "token_usage": run_result.token_usage,
+            },
+        )
+        await transcript_service.finalize_ledger(session, agent_run.id)
+    except Exception:  # noqa: BLE001  账本故障不改变评测成功结果
+        logger.warning("append OUTPUT event failed for agent run %s", agent_run.id, exc_info=True)
 
     context = {
         "copy_text": _extract_copy_text(run_result.output_data),
