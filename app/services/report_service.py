@@ -3,7 +3,7 @@
 from datetime import datetime, timezone
 from decimal import Decimal
 
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import (
@@ -17,6 +17,21 @@ from app.models import (
     EvalTask,
 )
 from app.services import online_eval_service, trend_service
+
+# 历史回放复用源运行的 case_run，聚合时必须排除，避免同一用例被统计两次
+RUN_MODE_REPLAY = "REPLAY"
+
+
+def _replay_run_ids():
+    return select(AgentRun.id).where(AgentRun.run_mode == RUN_MODE_REPLAY)
+
+
+def _exclude_replay_results():
+    # 离线结果可能没有 agent_run_id，NULL 必须保留
+    return or_(
+        EvalResult.agent_run_id.is_(None),
+        EvalResult.agent_run_id.not_in(_replay_run_ids()),
+    )
 
 
 class ReportNotFoundError(ValueError):
@@ -111,14 +126,20 @@ async def build_task_report(
         results = (
             await session.execute(
                 select(EvalResult)
-                .where(EvalResult.case_run_id.in_(run_ids))
+                .where(
+                    EvalResult.case_run_id.in_(run_ids),
+                    _exclude_replay_results(),
+                )
                 .order_by(EvalResult.metric_name)
             )
         ).scalars().all()
         for agent_run in (
             await session.execute(
                 select(AgentRun)
-                .where(AgentRun.case_run_id.in_(run_ids))
+                .where(
+                    AgentRun.case_run_id.in_(run_ids),
+                    AgentRun.run_mode != RUN_MODE_REPLAY,
+                )
                 .order_by(AgentRun.id)
             )
         ).scalars().all():

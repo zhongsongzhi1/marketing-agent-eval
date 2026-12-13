@@ -1,5 +1,6 @@
 """历史回放与结果复现：重跑 Agent 生成 REPLAY 运行，或只重跑评测器核对历史结果。"""
 
+import logging
 import uuid
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -13,6 +14,8 @@ from app.models import AgentRun, EvalCaseRun, EvalCaseVersion, EvalProductSnapsh
 from app.services import execution_service, online_eval_service, transcript_service
 
 RUN_MODE_REPLAY = "REPLAY"
+
+logger = logging.getLogger(__name__)
 
 
 class ReplayError(ValueError):
@@ -40,21 +43,38 @@ async def _load_product_data(session: AsyncSession, snapshot_id: int | None) -> 
     return snapshot.product_data if snapshot is not None else {}
 
 
-async def _resolve_specs(session: AsyncSession, source: AgentRun) -> tuple[dict, dict, dict]:
-    """离线取用例版本评测规格，线上取默认规格；返回 (specs, expected_facts, expected_params)。"""
+async def _resolve_specs(
+    session: AsyncSession, source: AgentRun
+) -> tuple[dict, dict, dict, int | None]:
+    """离线取用例版本评测规格，线上取默认规格。
+
+    返回 (specs, expected_facts, expected_params, case_version_product_snapshot_id)，
+    最后一个值用于源运行未记录产品快照时回退到用例版本快照。
+    """
 
     if source.case_run_id is None:
-        return dict(online_eval_service.DEFAULT_ONLINE_SPECS), {}, {}
+        specs = dict(online_eval_service.DEFAULT_ONLINE_SPECS)
+        if not specs:
+            raise RunNotReplayableError(
+                f"agent run {source.id} has no evaluation specs to replay"
+            )
+        return specs, {}, {}, None
     case_run = await session.get(EvalCaseRun, source.case_run_id)
     if case_run is None:
         raise RunNotReplayableError(f"case run {source.case_run_id} not found")
     case_version = await session.get(EvalCaseVersion, case_run.case_version_id)
     if case_version is None:
         raise RunNotReplayableError(f"case version {case_run.case_version_id} not found")
+    specs = dict(case_version.evaluation_specs or {})
+    if not specs:
+        raise RunNotReplayableError(
+            f"case version {case_version.id} has no evaluation specs to replay"
+        )
     return (
-        dict(case_version.evaluation_specs or {}),
+        specs,
         dict(case_version.expected_facts or {}),
         dict(case_version.expected_params or {}),
+        case_version.product_snapshot_id,
     )
 
 
@@ -75,8 +95,11 @@ async def replay_agent_run(
             f"agent run {source_agent_run_id} is {source.status}, only SUCCESS can be replayed"
         )
 
-    specs, expected_facts, expected_params = await _resolve_specs(session, source)
-    product_data = await _load_product_data(session, source.product_snapshot_id)
+    specs, expected_facts, expected_params, case_snapshot_id = await _resolve_specs(
+        session, source
+    )
+    product_snapshot_id = source.product_snapshot_id or case_snapshot_id
+    product_data = await _load_product_data(session, product_snapshot_id)
     started_at = datetime.now(timezone.utc)
     replay = AgentRun(
         run_code=f"REPLAY-{source.id}-{uuid.uuid4().hex[:8]}",
@@ -88,23 +111,26 @@ async def replay_agent_run(
         prompt_version=source.prompt_version,
         model_version=source.model_version,
         rule_version=source.rule_version,
-        product_snapshot_id=source.product_snapshot_id,
+        product_snapshot_id=product_snapshot_id,
         input_data=source.input_data,
         started_at=started_at,
     )
     session.add(replay)
     await session.flush()
     resolved_config = config or {}
-    await transcript_service.append_event(
-        session,
-        replay.id,
-        "INPUT",
-        {
-            "input_data": source.input_data or {},
-            "product_data": product_data,
-            "config": resolved_config,
-        },
-    )
+    try:
+        await transcript_service.append_event(
+            session,
+            replay.id,
+            "INPUT",
+            {
+                "input_data": source.input_data or {},
+                "product_data": product_data,
+                "config": resolved_config,
+            },
+        )
+    except Exception:  # noqa: BLE001  账本写入失败不能阻断回放执行
+        logger.warning("append INPUT event failed for agent run %s", replay.id, exc_info=True)
 
     try:
         run_result = await runner.run(
@@ -117,9 +143,16 @@ async def replay_agent_run(
         replay.error_message = str(exc)
         replay.completed_at = datetime.now(timezone.utc)
         replay.duration_ms = int((replay.completed_at - started_at).total_seconds() * 1000)
-        await transcript_service.append_event(session, replay.id, "ERROR", {"error": str(exc)})
-        await transcript_service.finalize_ledger(session, replay.id)
         await session.flush()
+        try:
+            await transcript_service.append_event(
+                session, replay.id, "ERROR", {"error": str(exc)}
+            )
+            await transcript_service.finalize_ledger(session, replay.id)
+        except Exception:  # noqa: BLE001  账本故障不覆盖原始异常与 FAILED 状态
+            logger.warning(
+                "append ERROR event failed for agent run %s", replay.id, exc_info=True
+            )
         return replay, []
 
     completed_at = datetime.now(timezone.utc)
@@ -129,19 +162,27 @@ async def replay_agent_run(
     replay.token_usage = run_result.token_usage
     replay.completed_at = completed_at
     replay.duration_ms = int((completed_at - started_at).total_seconds() * 1000)
-    await transcript_service.append_event(
-        session,
-        replay.id,
-        "OUTPUT",
-        {"output_data": run_result.output_data, "trace_id": run_result.trace_id},
-    )
-    await transcript_service.finalize_ledger(session, replay.id)
+    try:
+        await transcript_service.append_event(
+            session,
+            replay.id,
+            "OUTPUT",
+            {
+                "output_data": run_result.output_data,
+                "trace_id": run_result.trace_id,
+                "token_usage": run_result.token_usage,
+            },
+        )
+        await transcript_service.finalize_ledger(session, replay.id)
+    except Exception:  # noqa: BLE001  账本故障不改变回放成功结果
+        logger.warning("append OUTPUT event failed for agent run %s", replay.id, exc_info=True)
 
     # 复用源运行的评测器版本；源结果中 ERROR 的指标在这里自然重跑
     evaluator_version = (
         await session.scalar(
             select(EvalResult.evaluator_version)
             .where(EvalResult.agent_run_id == source.id)
+            .order_by(EvalResult.id)
             .limit(1)
         )
         or online_eval_service.DEFAULT_EVALUATOR_VERSION
@@ -190,7 +231,7 @@ async def reproduce_results(
     agent_run = await session.get(AgentRun, agent_run_id)
     if agent_run is None:
         raise SourceRunNotFoundError(f"agent run {agent_run_id} not found")
-    if agent_run.output_data is None:
+    if not agent_run.output_data:
         raise RunNotReplayableError(
             f"agent run {agent_run_id} has no output_data to reproduce"
         )
@@ -203,7 +244,9 @@ async def reproduce_results(
     if not stored:
         raise RunNotReplayableError(f"agent run {agent_run_id} has no stored results")
 
-    specs, expected_facts, expected_params = await _resolve_specs(session, agent_run)
+    specs, expected_facts, expected_params, case_snapshot_id = await _resolve_specs(
+        session, agent_run
+    )
     stored_metrics = {item.metric_name for item in stored}
     specs = {name: spec for name, spec in specs.items() if name in stored_metrics}
     for metric_name in stored_metrics - set(specs):
@@ -213,7 +256,9 @@ async def reproduce_results(
         "expected_facts": expected_facts,
         "expected_params": expected_params,
         "channel": (agent_run.input_data or {}).get("channel"),
-        "product_data": await _load_product_data(session, agent_run.product_snapshot_id),
+        "product_data": await _load_product_data(
+            session, agent_run.product_snapshot_id or case_snapshot_id
+        ),
     }
     outcomes = {
         outcome.metric_name: outcome for outcome in await evaluate_specs(specs, context)

@@ -17,6 +17,13 @@ class FakeJudge:
         return JudgeVerdict(status="PASS", score=Decimal("0.8000"), reason="通顺可投放")
 
 
+class FailingRunner:
+    """模拟 Agent 执行异常，用于验证回放失败路径。"""
+
+    async def run(self, *, input_data, product_data, config):
+        raise RuntimeError("agent exploded")
+
+
 def _passing_judge(monkeypatch) -> None:
     monkeypatch.setattr(llm_judge, "get_llm_judge", lambda: FakeJudge())
 
@@ -108,5 +115,50 @@ async def test_reproduce_results_is_read_only_and_detects_drift(monkeypatch) -> 
             report = await replay_service.reproduce_results(session, online_id)
             assert report["consistent"] is False
             assert {item["metric_name"]: item["same"] for item in report["items"]} == {"marketing_compliance": False, "content_quality": True}
+    finally:
+        await _cleanup()
+
+
+async def test_replay_runner_failure_records_failed_run(monkeypatch) -> None:
+    _passing_judge(monkeypatch)
+    _, online_id = await _result_sets()
+    try:
+        async with AsyncSessionLocal() as session:
+            replay, results = await replay_service.replay_agent_run(session, online_id, FailingRunner())
+            await session.commit()
+            assert (replay.run_mode, replay.status) == ("REPLAY", "FAILED")
+            assert "agent exploded" in replay.error_message
+            assert results == []
+            events = await transcript_service.list_events(session, replay.id)
+            assert [event.event_type for event in events] == ["INPUT", "ERROR"]
+            assert replay.ledger_hash == transcript_service.compute_ledger_hash(events)
+            stored = await session.scalar(select(func.count()).select_from(EvalResult).where(EvalResult.agent_run_id == replay.id))
+            assert stored == 0
+    finally:
+        await _cleanup()
+
+
+async def test_replay_rejects_unfinished_source_and_results_without_output() -> None:
+    _, online_id = await _result_sets()
+    try:
+        async with AsyncSessionLocal() as session:
+            failed = AgentRun(run_code=f"ONLINE-REPLAY-BAD-{uuid.uuid4().hex[:8]}", run_mode="PRODUCTION", status="FAILED", input_data={"channel": "SMS"}, output_data={"draft": "缴费提醒"})
+            empty = AgentRun(run_code=f"ONLINE-REPLAY-NULL-{uuid.uuid4().hex[:8]}", run_mode="PRODUCTION", status="SUCCESS", input_data={"channel": "SMS"})
+            session.add_all([failed, empty])
+            await session.commit()
+            with pytest.raises(replay_service.RunNotReplayableError):
+                await replay_service.replay_agent_run(session, failed.id, StaticAgentRunner({}))
+            with pytest.raises(replay_service.RunNotReplayableError):
+                await replay_service.reproduce_results(session, empty.id)
+    finally:
+        await _cleanup()
+
+
+async def test_reproduce_requires_stored_results() -> None:
+    _, online_id = await _result_sets()
+    try:
+        async with AsyncSessionLocal() as session:
+            with pytest.raises(replay_service.RunNotReplayableError):
+                await replay_service.reproduce_results(session, online_id)
     finally:
         await _cleanup()

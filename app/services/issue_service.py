@@ -3,10 +3,11 @@
 import uuid
 from datetime import datetime, timezone
 
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import (
+    AgentRun,
     EvalCase,
     EvalCaseRun,
     EvalIssue,
@@ -27,6 +28,19 @@ METRIC_BUSINESS_TYPE = {
     "marketing_compliance": "MARKETING_COMPLIANCE",
     "sms_length": "CONTENT_QUALITY",
 }
+
+# 历史回放复用源运行的 case_run，沉淀问题必须排除，避免重复提问题
+RUN_MODE_REPLAY = "REPLAY"
+
+
+def _exclude_replay_results():
+    # 离线结果可能没有 agent_run_id，NULL 必须保留
+    return or_(
+        EvalResult.agent_run_id.is_(None),
+        EvalResult.agent_run_id.not_in(
+            select(AgentRun.id).where(AgentRun.run_mode == RUN_MODE_REPLAY)
+        ),
+    )
 
 
 class IssueServiceError(ValueError):
@@ -187,6 +201,7 @@ async def promote_failed_results(
                 EvalCaseRun.task_id == task_id,
                 EvalResult.status == "FAIL",
                 EvalIssue.id.is_(None),
+                _exclude_replay_results(),
             )
             .order_by(EvalResult.id)
         )
@@ -197,7 +212,11 @@ async def promote_failed_results(
         .select_from(EvalIssue)
         .join(EvalResult, EvalResult.id == EvalIssue.source_eval_result_id)
         .join(EvalCaseRun, EvalCaseRun.id == EvalResult.case_run_id)
-        .where(EvalCaseRun.task_id == task_id, EvalResult.status == "FAIL")
+        .where(
+            EvalCaseRun.task_id == task_id,
+            EvalResult.status == "FAIL",
+            _exclude_replay_results(),
+        )
     )
 
     issues: list[EvalIssue] = []
