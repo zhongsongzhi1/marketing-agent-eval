@@ -3,6 +3,12 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
+from app.schemas.diagnosis import (
+    DiagnoseRequest,
+    DiagnosisRead,
+    RegressionCaseRead,
+    RegressionCaseRequest,
+)
 from app.schemas.issue import (
     IssueAnalysisCreate,
     IssueAnalysisRead,
@@ -14,7 +20,7 @@ from app.schemas.issue import (
     IssueRead,
     IssueUpdate,
 )
-from app.services import issue_service
+from app.services import case_service, diagnosis_service, issue_service
 from app.services.issue_service import (
     IssueAlreadyExistsError,
     IssueNotFoundError,
@@ -207,3 +213,64 @@ async def list_issue_cases(issue_id: int, db: AsyncSession = Depends(get_db)):
         return await issue_service.list_issue_cases(db, issue_id)
     except IssueNotFoundError as exc:
         raise _to_http_error(exc)
+
+
+@router.post("/{issue_id}/diagnose", response_model=DiagnosisRead)
+async def diagnose_issue(
+    issue_id: int,
+    payload: DiagnoseRequest | None = None,
+    db: AsyncSession = Depends(get_db),
+):
+    try:
+        report = await diagnosis_service.diagnose_issue(
+            db, issue_id, use_llm=payload.use_llm if payload else True
+        )
+        await db.commit()
+    except IssueNotFoundError as exc:
+        await db.rollback()
+        raise _to_http_error(exc)
+    except diagnosis_service.DiagnosisError as exc:
+        await db.rollback()
+        raise HTTPException(status_code=400, detail=str(exc))
+    return report
+
+
+@router.post(
+    "/{issue_id}/regression-case", response_model=RegressionCaseRead, status_code=201
+)
+async def create_regression_case(
+    issue_id: int,
+    payload: RegressionCaseRequest | None = None,
+    db: AsyncSession = Depends(get_db),
+):
+    try:
+        case, version = await diagnosis_service.create_regression_case_from_issue(
+            db,
+            issue_id,
+            case_code=payload.case_code if payload else None,
+            tags=payload.tags if payload else None,
+        )
+        tags = [item.tag for item in await case_service.list_tags(db, case.id)]
+        await db.commit()
+    except IssueNotFoundError as exc:
+        await db.rollback()
+        raise _to_http_error(exc)
+    except diagnosis_service.IssueNotDiagnosableError as exc:
+        await db.rollback()
+        raise HTTPException(status_code=409, detail=str(exc))
+    except diagnosis_service.DiagnosisError as exc:
+        await db.rollback()
+        raise HTTPException(status_code=400, detail=str(exc))
+    except IntegrityError:
+        await db.rollback()
+        raise HTTPException(status_code=409, detail="case_code already exists")
+    return {
+        "issue_id": issue_id,
+        "case_id": case.id,
+        "case_code": case.case_code,
+        "case_name": case.case_name,
+        "category": case.category,
+        "case_version_id": version.id,
+        "version": version.version,
+        "tags": tags,
+    }

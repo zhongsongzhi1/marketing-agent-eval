@@ -101,6 +101,16 @@ def build_parser() -> argparse.ArgumentParser:
     reproduce.add_argument("--run-id", type=int, required=True, help="agent_run id")
     reproduce.add_argument("--evaluator-version", help="只比对指定评测器版本的结果")
     reproduce.add_argument("--json", action="store_true", help="只输出 JSON 结论")
+
+    diagnose = sub.add_parser("diagnose", help="自动分析问题根因")
+    diagnose.add_argument("--issue-id", type=int, required=True)
+    diagnose.add_argument("--no-llm", action="store_true", help="只跑规则归因")
+    diagnose.add_argument("--json", action="store_true")
+
+    case_from_issue = sub.add_parser("case-from-issue", help="从问题生成回归用例")
+    case_from_issue.add_argument("--issue-id", type=int, required=True)
+    case_from_issue.add_argument("--case-code")
+    case_from_issue.add_argument("--json", action="store_true")
     return parser
 
 
@@ -523,6 +533,62 @@ async def run_reproduce(args) -> int:
     return EXIT_PASSED if report["consistent"] else EXIT_ERROR
 
 
+async def run_diagnose(args) -> int:
+    from app.services import diagnosis_service
+
+    async with AsyncSessionLocal() as session:
+        try:
+            report = await diagnosis_service.diagnose_issue(
+                session, args.issue_id, use_llm=not args.no_llm
+            )
+            await session.commit()
+        except (issue_service.IssueServiceError, diagnosis_service.DiagnosisError) as exc:
+            print(f"[diagnose] {exc}", file=sys.stderr)
+            return EXIT_ERROR
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False, default=str))
+    else:
+        print(
+            f"[diagnose] issue={report['issue_id']} method={report['analysis_method']} "
+            f"confirmed={report['confirmed_cause'] or '-'}"
+        )
+        for item in report["candidates"]:
+            print(f"  {item['cause']}: {item['confidence']} ({item['source']})")
+    return EXIT_PASSED
+
+
+async def run_case_from_issue(args) -> int:
+    from app.services import case_service, diagnosis_service
+
+    async with AsyncSessionLocal() as session:
+        try:
+            case, version = await diagnosis_service.create_regression_case_from_issue(
+                session, args.issue_id, case_code=args.case_code
+            )
+            tags = [item.tag for item in await case_service.list_tags(session, case.id)]
+            await session.commit()
+        except (issue_service.IssueServiceError, diagnosis_service.DiagnosisError) as exc:
+            print(f"[case-from-issue] {exc}", file=sys.stderr)
+            return EXIT_ERROR
+        payload = {
+            "issue_id": args.issue_id,
+            "case_id": case.id,
+            "case_code": case.case_code,
+            "case_name": case.case_name,
+            "case_version_id": version.id,
+            "version": version.version,
+            "tags": tags,
+        }
+    if args.json:
+        print(json.dumps(payload, ensure_ascii=False))
+    else:
+        print(
+            f"[case-from-issue] case={payload['case_code']} "
+            f"version={payload['version']} tags={','.join(tags)}"
+        )
+    return EXIT_PASSED
+
+
 async def async_main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
@@ -540,6 +606,10 @@ async def async_main(argv: list[str] | None = None) -> int:
             return await run_replay(args)
         if args.command == "reproduce":
             return await run_reproduce(args)
+        if args.command == "diagnose":
+            return await run_diagnose(args)
+        if args.command == "case-from-issue":
+            return await run_case_from_issue(args)
         return EXIT_ERROR
     finally:
         await execution_worker_pool.stop()
