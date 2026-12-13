@@ -271,10 +271,12 @@ async def _daily_trend(
 ) -> list[dict]:
     """按天聚合线上评测通过率，用于观察质量走势。"""
 
+    # 按 UTC 天截断，避免会话时区（如 Asia/Shanghai）造成日期错位
+    utc_created_at = AgentRun.created_at.op("AT TIME ZONE")("UTC")
     rows = (
         await session.execute(
             select(
-                func.date_trunc("day", AgentRun.created_at).label("day"),
+                func.date_trunc("day", utc_created_at).label("day"),
                 EvalResult.status,
                 func.count(),
             )

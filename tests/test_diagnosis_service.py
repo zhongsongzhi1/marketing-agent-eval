@@ -24,7 +24,7 @@ async def _cleanup() -> None:
             f"delete from eval_result where agent_run_id in ({runs})",
             f"delete from agent_run where id in ({runs})",
             "delete from eval_product_snapshot where snapshot_code like 'DIAG-%'",
-            "delete from eval_case where case_code like 'DIAG-%' or case_code like 'REGCASE-%'",
+            "delete from eval_case where case_code like 'DIAG-%' or case_code like 'REGCASE-DIAG-%'",
         ]
         for statement in statements:
             await session.execute(text(statement))

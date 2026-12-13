@@ -19,6 +19,7 @@ from app.models import (
     EvalResult,
 )
 from app.services import case_service, issue_service
+from app.services.result_scope import RUN_MODE_REPLAY, exclude_replay_results
 
 HIGH_SEVERITIES, LLM_METRIC = ("HIGH", "CRITICAL"), "issue_root_cause"
 
@@ -137,7 +138,9 @@ async def _related_results(session: AsyncSession, issue: EvalIssue) -> list[Eval
     return list(
         (
             await session.execute(
-                select(EvalResult).where(or_(*conditions)).order_by(EvalResult.id)
+                select(EvalResult)
+                .where(or_(*conditions), exclude_replay_results())
+                .order_by(EvalResult.id)
             )
         ).scalars().all()
     )
@@ -147,16 +150,22 @@ async def _source_run(
     session: AsyncSession, issue: EvalIssue, results: list[EvalResult]
 ) -> AgentRun | None:
     if issue.source_run_id:
-        return await session.get(AgentRun, issue.source_run_id)
+        run = await session.get(AgentRun, issue.source_run_id)
+        # 回放运行只是重放源运行的产物，不能作为归因证据
+        if run is not None and run.run_mode != RUN_MODE_REPLAY:
+            return run
     for item in results:
         if item.agent_run_id:
             run = await session.get(AgentRun, item.agent_run_id)
-            if run is not None:
+            if run is not None and run.run_mode != RUN_MODE_REPLAY:
                 return run
     if issue.source_case_run_id:
         return await session.scalar(
             select(AgentRun)
-            .where(AgentRun.case_run_id == issue.source_case_run_id)
+            .where(
+                AgentRun.case_run_id == issue.source_case_run_id,
+                AgentRun.run_mode != RUN_MODE_REPLAY,
+            )
             .order_by(AgentRun.id.desc())
             .limit(1)
         )
