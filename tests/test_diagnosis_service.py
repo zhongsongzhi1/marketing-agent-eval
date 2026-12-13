@@ -1,11 +1,18 @@
 import uuid
 from types import SimpleNamespace
 
-from sqlalchemy import select, text
+from sqlalchemy import func, select, text
 
 from app.core.database import AsyncSessionLocal
 from app.evaluation import llm_judge
-from app.models import AgentRun, EvalIssue, EvalIssueAnalysis, EvalProductSnapshot, EvalResult
+from app.models import (
+    AgentRun,
+    EvalIssue,
+    EvalIssueAnalysis,
+    EvalIssueCase,
+    EvalProductSnapshot,
+    EvalResult,
+)
 from app.services import diagnosis_service
 
 
@@ -120,5 +127,33 @@ async def test_rule_diagnosis_and_llm_refinement(monkeypatch) -> None:
         async with AsyncSessionLocal() as session:
             broken = await diagnosis_service.diagnose_issue(session, high_id)
         assert broken["analysis_method"] == "RULE" and broken["candidates"] == fallback["candidates"]
+    finally:
+        await _cleanup()
+
+
+async def test_regression_case_generation_is_idempotent() -> None:
+    issue_id = await _seed(severity="HIGH")
+    try:
+        async with AsyncSessionLocal() as session:
+            case, version = await diagnosis_service.create_regression_case_from_issue(session, issue_id)
+            await session.commit()
+            first_id, first_version = case.id, version.id
+        async with AsyncSessionLocal() as session:
+            again, again_version = await diagnosis_service.create_regression_case_from_issue(session, issue_id)
+            await session.commit()
+            link_count = await session.scalar(
+                select(func.count())
+                .select_from(EvalIssueCase)
+                .where(EvalIssueCase.issue_id == issue_id)
+            )
+        assert (case.category, version.source, version.approval_status, version.version) == (
+            "MARKETING_COMPLIANCE",
+            "GENERATED",
+            "APPROVED",
+            1,
+        )
+        assert version.expected_facts == {"interest_rate": "3.5%"}
+        assert version.input_data == {"channel": "SMS", "query": "装修贷"}
+        assert (again.id, again_version.id, link_count) == (first_id, first_version, 1)
     finally:
         await _cleanup()

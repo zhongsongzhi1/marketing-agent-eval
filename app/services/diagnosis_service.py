@@ -317,3 +317,195 @@ async def diagnose_issue(
         "required_manual_review": required_manual_review,
         "evidence_count": evidence_count,
     }
+
+
+# ---------------------------------------------------------------- 回归用例生成
+
+
+async def _case_version_for_run(
+    session: AsyncSession, run: AgentRun | None
+) -> EvalCaseVersion | None:
+    if run is None or run.case_run_id is None:
+        return None
+    case_run = await session.get(EvalCaseRun, run.case_run_id)
+    if case_run is None or case_run.case_version_id is None:
+        return None
+    return await session.get(EvalCaseVersion, case_run.case_version_id)
+
+
+def _expected_facts_from_details(failed: list[EvalResult], snapshot_data: dict) -> dict:
+    facts: dict = {}
+    for result in failed:
+        for detail in _detail_slices(result.details):
+            facts.update(
+                {
+                    field: payload.get("expected")
+                    if isinstance(payload, dict)
+                    else payload
+                    for field, payload in (detail.get("missing") or {}).items()
+                }
+            )
+            facts.update(
+                {
+                    field: snapshot_data[field]
+                    for field in detail.get("checked") or []
+                    if field not in facts and field in snapshot_data
+                }
+            )
+    return facts
+
+
+async def _build_expected_facts(
+    session: AsyncSession,
+    run: AgentRun,
+    failed: list[EvalResult],
+    snapshot: EvalProductSnapshot | None,
+) -> dict:
+    snapshot_data = (snapshot.product_data if snapshot is not None else {}) or {}
+    facts = _expected_facts_from_details(failed, snapshot_data)
+    if facts:
+        return facts
+    case_version = await _case_version_for_run(session, run)
+    if case_version is not None and case_version.expected_facts:
+        return dict(case_version.expected_facts)
+    return {
+        key: value
+        for key, value in snapshot_data.items()
+        if isinstance(value, (str, int, float))
+    }
+
+
+def _spec_for_result(result: EvalResult, expected_facts: dict) -> dict:
+    metric = result.metric_name
+    details = _detail_slices(result.details)
+    rubric = next((detail.get("rubric") for detail in details if detail.get("rubric")), None)
+    max_chars = next(
+        (detail.get("max_chars") for detail in details if detail.get("max_chars")), None
+    )
+    if metric == "marketing_compliance":
+        return {metric: {"enabled": True, "evaluator": "rule", "checks": ["forbidden_words"]}}
+    if metric == "product_accuracy":
+        return {
+            metric: {
+                "enabled": True,
+                "evaluator": "rule",
+                "checks": list(expected_facts) or ["interest_rate"],
+            }
+        }
+    if metric == "sms_length":
+        return {
+            metric: {
+                "enabled": True,
+                "evaluator": "rule",
+                "config": {"max_chars": int(max_chars or 70)},
+            }
+        }
+    return {
+        metric: {
+            "enabled": True,
+            "evaluator": "rule_and_llm",
+            "rubric": rubric
+            or DEFAULT_RUBRICS.get(metric)
+            or f"判断输出是否满足指标：{metric}",
+        }
+    }
+
+
+async def _build_specs(
+    session: AsyncSession,
+    run: AgentRun,
+    failed: list[EvalResult],
+    expected_facts: dict,
+) -> dict:
+    specs: dict = {}
+    for result in failed:
+        specs.update(_spec_for_result(result, expected_facts))
+    if specs:
+        return specs
+    case_version = await _case_version_for_run(session, run)
+    if case_version is not None and case_version.evaluation_specs:
+        return dict(case_version.evaluation_specs)
+    return {
+        "marketing_compliance": {
+            "enabled": True,
+            "evaluator": "rule",
+            "checks": ["forbidden_words"],
+        }
+    }
+
+
+async def create_regression_case_from_issue(
+    session: AsyncSession,
+    issue_id: int,
+    *,
+    case_code: str | None = None,
+    tags: list[str] | None = None,
+) -> tuple[EvalCase, EvalCaseVersion]:
+    issue = await issue_service.get_issue(session, issue_id)
+    existing = await session.scalar(
+        select(EvalIssueCase)
+        .where(
+            EvalIssueCase.issue_id == issue_id,
+            EvalIssueCase.relation_type == "REGRESSION_CASE",
+        )
+        .order_by(EvalIssueCase.id)
+        .limit(1)
+    )
+    if existing is not None:
+        case = await case_service.get_case(session, existing.case_id)
+        version = (
+            await session.get(EvalCaseVersion, existing.case_version_id)
+            if existing.case_version_id
+            else None
+        )
+        version = version or await session.scalar(
+            select(EvalCaseVersion)
+            .where(EvalCaseVersion.case_id == case.id)
+            .order_by(EvalCaseVersion.version.desc())
+            .limit(1)
+        )
+        if version is None:
+            raise IssueNotDiagnosableError(f"regression case {case.id} has no version")
+        return case, version
+    results = await _related_results(session, issue)
+    run = await _source_run(session, issue, results)
+    if run is None:
+        raise IssueNotDiagnosableError(
+            f"issue {issue_id} has no source agent run to build regression case"
+        )
+    failed = [item for item in results if item.status in ("FAIL", "ERROR")]
+    snapshot = await _load_snapshot(session, run)
+    expected_facts = await _build_expected_facts(session, run, failed, snapshot)
+    specs = await _build_specs(session, run, failed, expected_facts)
+    case = await case_service.create_case(
+        session,
+        case_code=case_code or f"REGCASE-{issue.issue_code}",
+        case_name=f"回归：{issue.title}"[:128],
+        category=CATEGORY_BY_BUSINESS_TYPE.get(
+            issue.business_issue_type, "CONTENT_QUALITY"
+        ),
+    )
+    version = await case_service.create_version(
+        session,
+        case.id,
+        version=1,
+        input_data=dict(run.input_data or {}),
+        expected_facts=expected_facts or None,
+        evaluation_specs=specs,
+        product_snapshot_id=run.product_snapshot_id,
+        source="GENERATED",
+        created_by="diagnosis_service",
+    )
+    version.approval_status = "APPROVED"
+    for tag in dict.fromkeys(["regression", issue.issue_code, *(tags or [])]):
+        if tag:
+            await case_service.add_tag(session, case.id, tag)
+    await issue_service.link_case(
+        session,
+        issue_id,
+        case_id=case.id,
+        relation_type="REGRESSION_CASE",
+        case_version_id=version.id,
+    )
+    await session.flush()
+    return case, version
