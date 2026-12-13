@@ -1,0 +1,243 @@
+"""历史回放与结果复现：重跑 Agent 生成 REPLAY 运行，或只重跑评测器核对历史结果。"""
+
+import uuid
+from datetime import datetime, timezone
+from decimal import Decimal
+
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.agent.runner import AgentRunner
+from app.evaluation.evaluators import evaluate_specs
+from app.models import AgentRun, EvalCaseRun, EvalCaseVersion, EvalProductSnapshot, EvalResult
+from app.services import execution_service, online_eval_service, transcript_service
+
+RUN_MODE_REPLAY = "REPLAY"
+
+
+class ReplayError(ValueError):
+    """回放/复现业务规则错误，API 层据此映射为 4xx。"""
+
+
+class SourceRunNotFoundError(ReplayError):
+    pass
+
+
+class RunNotReplayableError(ReplayError):
+    pass
+
+
+def _evaluator_type(details: dict) -> str:
+    if "llm" in details or details.get("evaluator") == "llm":
+        return "LLM"
+    return "RULE"
+
+
+async def _load_product_data(session: AsyncSession, snapshot_id: int | None) -> dict:
+    if snapshot_id is None:
+        return {}
+    snapshot = await session.get(EvalProductSnapshot, snapshot_id)
+    return snapshot.product_data if snapshot is not None else {}
+
+
+async def _resolve_specs(session: AsyncSession, source: AgentRun) -> tuple[dict, dict, dict]:
+    """离线取用例版本评测规格，线上取默认规格；返回 (specs, expected_facts, expected_params)。"""
+
+    if source.case_run_id is None:
+        return dict(online_eval_service.DEFAULT_ONLINE_SPECS), {}, {}
+    case_run = await session.get(EvalCaseRun, source.case_run_id)
+    if case_run is None:
+        raise RunNotReplayableError(f"case run {source.case_run_id} not found")
+    case_version = await session.get(EvalCaseVersion, case_run.case_version_id)
+    if case_version is None:
+        raise RunNotReplayableError(f"case version {case_run.case_version_id} not found")
+    return (
+        dict(case_version.evaluation_specs or {}),
+        dict(case_version.expected_facts or {}),
+        dict(case_version.expected_params or {}),
+    )
+
+
+async def replay_agent_run(
+    session: AsyncSession,
+    source_agent_run_id: int,
+    runner: AgentRunner,
+    *,
+    config: dict | None = None,
+) -> tuple[AgentRun, list[EvalResult]]:
+    """用同一输入与产品快照重跑 Agent，产出 REPLAY 运行及其评测结果。"""
+
+    source = await session.get(AgentRun, source_agent_run_id)
+    if source is None:
+        raise SourceRunNotFoundError(f"agent run {source_agent_run_id} not found")
+    if source.status != "SUCCESS":
+        raise RunNotReplayableError(
+            f"agent run {source_agent_run_id} is {source.status}, only SUCCESS can be replayed"
+        )
+
+    specs, expected_facts, expected_params = await _resolve_specs(session, source)
+    product_data = await _load_product_data(session, source.product_snapshot_id)
+    started_at = datetime.now(timezone.utc)
+    replay = AgentRun(
+        run_code=f"REPLAY-{source.id}-{uuid.uuid4().hex[:8]}",
+        case_run_id=source.case_run_id,
+        source_run_id=source.id,
+        run_mode=RUN_MODE_REPLAY,
+        status="RUNNING",
+        agent_version=source.agent_version,
+        prompt_version=source.prompt_version,
+        model_version=source.model_version,
+        rule_version=source.rule_version,
+        product_snapshot_id=source.product_snapshot_id,
+        input_data=source.input_data,
+        started_at=started_at,
+    )
+    session.add(replay)
+    await session.flush()
+    resolved_config = config or {}
+    await transcript_service.append_event(
+        session,
+        replay.id,
+        "INPUT",
+        {
+            "input_data": source.input_data or {},
+            "product_data": product_data,
+            "config": resolved_config,
+        },
+    )
+
+    try:
+        run_result = await runner.run(
+            input_data=source.input_data or {},
+            product_data=product_data,
+            config=resolved_config,
+        )
+    except Exception as exc:  # noqa: BLE001  回放失败必须落库
+        replay.status = "FAILED"
+        replay.error_message = str(exc)
+        replay.completed_at = datetime.now(timezone.utc)
+        replay.duration_ms = int((replay.completed_at - started_at).total_seconds() * 1000)
+        await transcript_service.append_event(session, replay.id, "ERROR", {"error": str(exc)})
+        await transcript_service.finalize_ledger(session, replay.id)
+        await session.flush()
+        return replay, []
+
+    completed_at = datetime.now(timezone.utc)
+    replay.status = "SUCCESS"
+    replay.output_data = run_result.output_data
+    replay.trace_id = run_result.trace_id
+    replay.token_usage = run_result.token_usage
+    replay.completed_at = completed_at
+    replay.duration_ms = int((completed_at - started_at).total_seconds() * 1000)
+    await transcript_service.append_event(
+        session,
+        replay.id,
+        "OUTPUT",
+        {"output_data": run_result.output_data, "trace_id": run_result.trace_id},
+    )
+    await transcript_service.finalize_ledger(session, replay.id)
+
+    # 复用源运行的评测器版本；源结果中 ERROR 的指标在这里自然重跑
+    evaluator_version = (
+        await session.scalar(
+            select(EvalResult.evaluator_version)
+            .where(EvalResult.agent_run_id == source.id)
+            .limit(1)
+        )
+        or online_eval_service.DEFAULT_EVALUATOR_VERSION
+    )
+    context = {
+        "copy_text": execution_service._extract_copy_text(run_result.output_data),
+        "expected_facts": expected_facts,
+        "expected_params": expected_params,
+        "channel": (source.input_data or {}).get("channel"),
+        "product_data": product_data,
+    }
+    results: list[EvalResult] = []
+    for outcome in await evaluate_specs(specs, context):
+        evaluator_type = _evaluator_type(outcome.details)
+        result = EvalResult(
+            case_run_id=source.case_run_id,
+            agent_run_id=replay.id,
+            evaluator_name=f"{outcome.metric_name}_{evaluator_type.lower()}_evaluator",
+            evaluator_type=evaluator_type,
+            metric_name=outcome.metric_name,
+            score=outcome.score,
+            status=outcome.status,
+            details=outcome.details,
+            evaluator_version=evaluator_version,
+        )
+        session.add(result)
+        results.append(result)
+    await session.flush()
+    return replay, results
+
+
+def _score_equal(left: Decimal | None, right: Decimal | None) -> bool:
+    if left is None or right is None:
+        return left is None and right is None
+    return Decimal(str(left)) == Decimal(str(right))
+
+
+async def reproduce_results(
+    session: AsyncSession,
+    agent_run_id: int,
+    *,
+    evaluator_version: str | None = None,
+) -> dict:
+    """只重跑评测器核对历史结果，不重新调用 Agent，也不写入任何结果。"""
+
+    agent_run = await session.get(AgentRun, agent_run_id)
+    if agent_run is None:
+        raise SourceRunNotFoundError(f"agent run {agent_run_id} not found")
+    if agent_run.output_data is None:
+        raise RunNotReplayableError(
+            f"agent run {agent_run_id} has no output_data to reproduce"
+        )
+    statement = select(EvalResult).where(EvalResult.agent_run_id == agent_run_id)
+    if evaluator_version is not None:
+        statement = statement.where(EvalResult.evaluator_version == evaluator_version)
+    stored = list(
+        (await session.execute(statement.order_by(EvalResult.metric_name))).scalars().all()
+    )
+    if not stored:
+        raise RunNotReplayableError(f"agent run {agent_run_id} has no stored results")
+
+    specs, expected_facts, expected_params = await _resolve_specs(session, agent_run)
+    stored_metrics = {item.metric_name for item in stored}
+    specs = {name: spec for name, spec in specs.items() if name in stored_metrics}
+    for metric_name in stored_metrics - set(specs):
+        specs[metric_name] = {"enabled": True, "evaluator": "rule"}
+    context = {
+        "copy_text": execution_service._extract_copy_text(agent_run.output_data),
+        "expected_facts": expected_facts,
+        "expected_params": expected_params,
+        "channel": (agent_run.input_data or {}).get("channel"),
+        "product_data": await _load_product_data(session, agent_run.product_snapshot_id),
+    }
+    outcomes = {
+        outcome.metric_name: outcome for outcome in await evaluate_specs(specs, context)
+    }
+    items: list[dict] = []
+    consistent = True
+    for result in stored:
+        outcome = outcomes.get(result.metric_name)
+        reproduced_status = outcome.status if outcome is not None else None
+        reproduced_score = outcome.score if outcome is not None else None
+        same = reproduced_status == result.status and _score_equal(
+            result.score, reproduced_score
+        )
+        consistent = consistent and same
+        items.append(
+            {
+                "metric_name": result.metric_name,
+                "stored_status": result.status,
+                "reproduced_status": reproduced_status,
+                "stored_score": str(result.score) if result.score is not None else None,
+                "reproduced_score": (
+                    str(reproduced_score) if reproduced_score is not None else None
+                ),
+                "same": same,
+            }
+        )
+    return {"agent_run_id": agent_run_id, "consistent": consistent, "items": items}
