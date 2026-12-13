@@ -194,7 +194,9 @@ async def _llm_refine(
         "你在做营销文案 Agent 质量问题的根因归因。"
         f"业务问题类型：{issue.business_issue_type}；现象：{issue.title}。"
         f"只能从这些候选根因中选择：{options}。"
-        '只输出 JSON：{"cause": "...", "confidence": 0~1, "reason": "..."}。'
+        '只输出 JSON：{"pass": true/false, "score": 0~1, "cause": "...", '
+        '"confidence": 0~1, "reason": "..."}。'
+        "pass 表示该归因是否成立，score 与 confidence 为同一 0~1 置信度（数值一致）。"
         f"证据：{json.dumps(evidence, ensure_ascii=False, default=str)}"
     )
     try:
@@ -207,7 +209,7 @@ async def _llm_refine(
             expected={"candidates": [item["cause"] for item in candidates]},
             product_data=evidence.get("product_snapshot") or {},
         )
-    except llm_judge.JudgeError:
+    except Exception:  # noqa: BLE001 LLM 任何失败（含响应结构异常）都降级为纯规则归因
         return None
     raw, allowed = verdict.raw or {}, [item["cause"] for item in candidates]
     cause, raw_confidence = (

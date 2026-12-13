@@ -116,5 +116,9 @@ async def test_rule_diagnosis_and_llm_refinement(monkeypatch) -> None:
         async with AsyncSessionLocal() as session:
             fallback = await diagnosis_service.diagnose_issue(session, high_id)
         assert fallback["analysis_method"] == "RULE" and [item["source"] for item in fallback["candidates"]] == ["RULE", "RULE"]
+        judge.error = RuntimeError("response shape broken")
+        async with AsyncSessionLocal() as session:
+            broken = await diagnosis_service.diagnose_issue(session, high_id)
+        assert broken["analysis_method"] == "RULE" and broken["candidates"] == fallback["candidates"]
     finally:
         await _cleanup()
