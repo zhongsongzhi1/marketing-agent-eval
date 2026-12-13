@@ -14,13 +14,14 @@ import sys
 import time
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 
 from app.agent.runner import get_agent_runner
 from app.core.config import settings
 from app.core.database import AsyncSessionLocal, engine
 from app.core.worker_pool import execution_worker_pool
 from app.models import (
+    AgentRun,
     EvalCase,
     EvalCaseRun,
     EvalCaseVersion,
@@ -137,7 +138,17 @@ async def _failing_cases(task_id: int) -> list[dict]:
                 .join(EvalCaseRun, EvalCaseRun.id == EvalResult.case_run_id)
                 .join(EvalCaseVersion, EvalCaseVersion.id == EvalCaseRun.case_version_id)
                 .join(EvalCase, EvalCase.id == EvalCaseVersion.case_id)
-                .where(EvalCaseRun.task_id == task_id, EvalResult.status == "FAIL")
+                .where(
+                    EvalCaseRun.task_id == task_id,
+                    EvalResult.status == "FAIL",
+                    # 回放结果复用源 case_run，不能参与门禁；离线结果 agent_run_id 为 NULL 需保留
+                    or_(
+                        EvalResult.agent_run_id.is_(None),
+                        EvalResult.agent_run_id.not_in(
+                            select(AgentRun.id).where(AgentRun.run_mode == "REPLAY")
+                        ),
+                    ),
+                )
                 .order_by(EvalResult.id)
             )
         ).all()

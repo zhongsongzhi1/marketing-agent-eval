@@ -48,8 +48,8 @@ async def _resolve_specs(
 ) -> tuple[dict, dict, dict, int | None]:
     """离线取用例版本评测规格，线上取默认规格。
 
-    返回 (specs, expected_facts, expected_params, case_version_product_snapshot_id)，
-    最后一个值用于源运行未记录产品快照时回退到用例版本快照。
+    返回 (specs, expected_facts, expected_params, product_snapshot_id)，
+    产品快照按 源运行 → 源 case_run → 用例版本 依次回退，与 execution_service 取法一致。
     """
 
     if source.case_run_id is None:
@@ -58,7 +58,7 @@ async def _resolve_specs(
             raise RunNotReplayableError(
                 f"agent run {source.id} has no evaluation specs to replay"
             )
-        return specs, {}, {}, None
+        return specs, {}, {}, source.product_snapshot_id
     case_run = await session.get(EvalCaseRun, source.case_run_id)
     if case_run is None:
         raise RunNotReplayableError(f"case run {source.case_run_id} not found")
@@ -74,7 +74,9 @@ async def _resolve_specs(
         specs,
         dict(case_version.expected_facts or {}),
         dict(case_version.expected_params or {}),
-        case_version.product_snapshot_id,
+        source.product_snapshot_id
+        or case_run.product_snapshot_id
+        or case_version.product_snapshot_id,
     )
 
 
@@ -95,10 +97,9 @@ async def replay_agent_run(
             f"agent run {source_agent_run_id} is {source.status}, only SUCCESS can be replayed"
         )
 
-    specs, expected_facts, expected_params, case_snapshot_id = await _resolve_specs(
+    specs, expected_facts, expected_params, product_snapshot_id = await _resolve_specs(
         session, source
     )
-    product_snapshot_id = source.product_snapshot_id or case_snapshot_id
     product_data = await _load_product_data(session, product_snapshot_id)
     started_at = datetime.now(timezone.utc)
     replay = AgentRun(
@@ -244,7 +245,7 @@ async def reproduce_results(
     if not stored:
         raise RunNotReplayableError(f"agent run {agent_run_id} has no stored results")
 
-    specs, expected_facts, expected_params, case_snapshot_id = await _resolve_specs(
+    specs, expected_facts, expected_params, product_snapshot_id = await _resolve_specs(
         session, agent_run
     )
     stored_metrics = {item.metric_name for item in stored}
@@ -256,9 +257,7 @@ async def reproduce_results(
         "expected_facts": expected_facts,
         "expected_params": expected_params,
         "channel": (agent_run.input_data or {}).get("channel"),
-        "product_data": await _load_product_data(
-            session, agent_run.product_snapshot_id or case_snapshot_id
-        ),
+        "product_data": await _load_product_data(session, product_snapshot_id),
     }
     outcomes = {
         outcome.metric_name: outcome for outcome in await evaluate_specs(specs, context)

@@ -23,6 +23,12 @@ STATUS_CANCELLED = "CANCELLED"
 GATE_PASSED = "PASSED"
 GATE_BLOCKED = "BLOCKED"
 
+# 回放结果复用源运行的 case_run，聚合时必须排除；离线结果可能没有 agent_run_id，NULL 必须保留
+NON_REPLAY_RESULT_SQL = (
+    "(r.agent_run_id is null or r.agent_run_id not in "
+    "(select id from agent_run where run_mode = 'REPLAY'))"
+)
+
 
 class TaskServiceError(ValueError):
     """业务规则错误，API 层据此映射为 4xx。"""
@@ -226,12 +232,12 @@ async def complete_task(session: AsyncSession, task_id: int) -> EvalTask:
 
     passed_cases = await session.scalar(
         text(
-            """
+            f"""
             select count(*) from (
                 select r.case_run_id
                 from eval_result r
                 join eval_case_run cr on cr.id = r.case_run_id
-                where cr.task_id = :task_id
+                where cr.task_id = :task_id and {NON_REPLAY_RESULT_SQL}
                 group by r.case_run_id
                 having bool_and(r.status = 'PASS')
             ) t
@@ -241,11 +247,11 @@ async def complete_task(session: AsyncSession, task_id: int) -> EvalTask:
     )
     has_failure = await session.scalar(
         text(
-            """
+            f"""
             select exists (
                 select 1 from eval_result r
                 join eval_case_run cr on cr.id = r.case_run_id
-                where cr.task_id = :task_id and r.status = 'FAIL'
+                where cr.task_id = :task_id and {NON_REPLAY_RESULT_SQL} and r.status = 'FAIL'
             )
             """
         ),

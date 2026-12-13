@@ -162,3 +162,95 @@ async def test_reproduce_requires_stored_results() -> None:
                 await replay_service.reproduce_results(session, online_id)
     finally:
         await _cleanup()
+
+
+async def test_replay_requires_specs_and_stored_results() -> None:
+    """用例版本无评测规格时，回放与复现都必须拒绝而不是静默返回 0 结果。"""
+
+    run_id = None
+    try:
+        async with AsyncSessionLocal() as session:
+            task = EvalTask(
+                task_code=f"REPLAY-TEST-TASK-{uuid.uuid4().hex[:8]}",
+                task_name="无规格回放",
+                evaluation_mode="OFFLINE",
+            )
+            case = EvalCase(
+                case_code=f"REPLAY-TEST-CASE-{uuid.uuid4().hex[:8]}",
+                case_name="无规格用例",
+                category="CONTENT_QUALITY",
+            )
+            session.add_all([task, case])
+            await session.flush()
+            version = EvalCaseVersion(
+                case_id=case.id,
+                version=1,
+                input_data={"channel": "SMS"},
+                evaluation_specs={},
+            )
+            session.add(version)
+            await session.flush()
+            case_run = EvalCaseRun(
+                task_id=task.id,
+                case_version_id=version.id,
+                run_status="SUCCESS",
+                input_data={"channel": "SMS"},
+            )
+            session.add(case_run)
+            await session.flush()
+            run = AgentRun(
+                run_code=f"ONLINE-REPLAY-NOSPEC-{uuid.uuid4().hex[:8]}",
+                case_run_id=case_run.id,
+                run_mode="EVALUATION",
+                status="SUCCESS",
+                input_data={"channel": "SMS"},
+                output_data={"draft": "装修贷款年化 3.6%"},
+            )
+            session.add(run)
+            await session.commit()
+            run_id = run.id
+
+        async with AsyncSessionLocal() as session:
+            with pytest.raises(replay_service.RunNotReplayableError):
+                await replay_service.reproduce_results(session, run_id)
+            session.add(
+                EvalResult(
+                    agent_run_id=run_id,
+                    evaluator_name="marketing_compliance_rule_evaluator",
+                    evaluator_type="RULE",
+                    metric_name="marketing_compliance",
+                    score=Decimal("1.0000"),
+                    status="PASS",
+                    evaluator_version="REPLAY-TEST-E1",
+                )
+            )
+            await session.flush()
+            with pytest.raises(replay_service.RunNotReplayableError):
+                await replay_service.reproduce_results(session, run_id)
+            with pytest.raises(replay_service.RunNotReplayableError):
+                await replay_service.replay_agent_run(session, run_id, StaticAgentRunner({}))
+    finally:
+        await _cleanup()
+
+
+async def test_replay_survives_ledger_write_failure(monkeypatch) -> None:
+    """账本写入故障不能阻断回放：仍创建 REPLAY 运行并返回结果。"""
+
+    _passing_judge(monkeypatch)
+    _, online_id = await _result_sets()
+
+    def explode(*args, **kwargs):
+        raise RuntimeError("ledger is down")
+
+    monkeypatch.setattr(replay_service.transcript_service, "append_event", explode)
+    try:
+        async with AsyncSessionLocal() as session:
+            replay, results = await replay_service.replay_agent_run(
+                session, online_id, StaticAgentRunner({"draft": "装修贷款年化 3.6%"})
+            )
+            await session.commit()
+            assert (replay.run_mode, replay.status) == ("REPLAY", "SUCCESS")
+            assert replay.id is not None
+            assert results
+    finally:
+        await _cleanup()

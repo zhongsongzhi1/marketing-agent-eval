@@ -22,6 +22,8 @@ from app.services import transcript_service
 
 COPY_TEXT_KEYS = ("draft", "copy", "text", "sms", "content")
 
+RUN_MODE_REPLAY = "REPLAY"
+
 logger = logging.getLogger(__name__)
 
 
@@ -35,6 +37,16 @@ class ExecutionNotFoundError(ExecutionError):
 
 class InvalidRunStateError(ExecutionError):
     pass
+
+
+def _exclude_replay_results():
+    # 回放结果复用源 case_run，判定是否已评测时必须排除；离线结果 agent_run_id 为 NULL 需保留
+    return or_(
+        EvalResult.agent_run_id.is_(None),
+        EvalResult.agent_run_id.not_in(
+            select(AgentRun.id).where(AgentRun.run_mode == RUN_MODE_REPLAY)
+        ),
+    )
 
 
 def _extract_copy_text(output_data: dict | None) -> str:
@@ -73,7 +85,9 @@ async def execute_case_run(
         )
 
     existing_results = await session.scalar(
-        select(func.count()).select_from(EvalResult).where(EvalResult.case_run_id == case_run_id)
+        select(func.count())
+        .select_from(EvalResult)
+        .where(EvalResult.case_run_id == case_run_id, _exclude_replay_results())
     )
     if existing_results:
         raise InvalidRunStateError(f"case run {case_run_id} already has evaluation results")
