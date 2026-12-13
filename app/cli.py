@@ -395,15 +395,19 @@ async def run_online(args) -> int:
 
     specs = online_eval_service.rule_only_specs() if args.no_llm else None
     async with AsyncSessionLocal() as session:
-        runs = await online_eval_service.evaluate_pending_runs(
-            session,
-            limit=args.limit,
-            since=since,
-            specs=specs,
-            evaluator_version=args.evaluator_version,
-            retry_errors=args.retry_errors,
-            strategy=args.strategy,
-        )
+        try:
+            runs = await online_eval_service.evaluate_pending_runs(
+                session,
+                limit=args.limit,
+                since=since,
+                specs=specs,
+                evaluator_version=args.evaluator_version,
+                retry_errors=args.retry_errors,
+                strategy=args.strategy,
+            )
+        except online_eval_service.OnlineEvalError as exc:
+            print(f"[online] {exc}", file=sys.stderr)
+            return EXIT_ERROR
         try:
             summary = await online_eval_service.summarize_online(
                 session, since=since, until=until, dimension=args.dimension
