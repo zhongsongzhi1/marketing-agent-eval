@@ -17,6 +17,7 @@ from app.models import (
     EvalResult,
     EvalTask,
 )
+from app.services import transcript_service
 
 COPY_TEXT_KEYS = ("draft", "copy", "text", "sms", "content")
 
@@ -105,6 +106,17 @@ async def execute_case_run(
     session.add(agent_run)
     await session.flush()
 
+    await transcript_service.append_event(
+        session,
+        agent_run.id,
+        "INPUT",
+        {
+            "input_data": case_run.input_data or {},
+            "product_data": product_data,
+            "config": task.config_snapshot or {},
+        },
+    )
+
     try:
         run_result = await runner.run(
             input_data=case_run.input_data or {},
@@ -117,6 +129,11 @@ async def execute_case_run(
         agent_run.error_message = str(exc)
         agent_run.completed_at = completed_at
         agent_run.duration_ms = _duration_ms(started_at, completed_at)
+
+        await transcript_service.append_event(
+            session, agent_run.id, "ERROR", {"error": str(exc)}
+        )
+        await transcript_service.finalize_ledger(session, agent_run.id)
 
         case_run.run_status = "FAILED"
         case_run.error_code = "AGENT_EXECUTION_ERROR"
@@ -133,6 +150,18 @@ async def execute_case_run(
     agent_run.token_usage = run_result.token_usage
     agent_run.completed_at = completed_at
     agent_run.duration_ms = _duration_ms(started_at, completed_at)
+
+    await transcript_service.append_event(
+        session,
+        agent_run.id,
+        "OUTPUT",
+        {
+            "output_data": run_result.output_data,
+            "trace_id": run_result.trace_id,
+            "token_usage": run_result.token_usage,
+        },
+    )
+    await transcript_service.finalize_ledger(session, agent_run.id)
 
     context = {
         "copy_text": _extract_copy_text(run_result.output_data),

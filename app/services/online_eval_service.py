@@ -12,7 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.evaluation.evaluators import evaluate_specs
 from app.models import AgentRun, EvalIssue, EvalProductSnapshot, EvalResult
-from app.services import issue_service
+from app.services import issue_service, transcript_service
 from app.services.execution_service import COPY_TEXT_KEYS
 
 RUN_MODE_PRODUCTION = "PRODUCTION"
@@ -110,6 +110,7 @@ async def ingest_agent_run(
     model_version: str | None = None,
     rule_version: str | None = None,
     error_message: str | None = None,
+    events: list[dict] | None = None,
 ) -> tuple[AgentRun, bool]:
     """线上系统回传一次运行记录，run_code 重复时不重复入库。"""
 
@@ -153,6 +154,30 @@ async def ingest_agent_run(
     )
     session.add(agent_run)
     await session.flush()
+    if events:
+        for item in events:
+            await transcript_service.append_event(
+                session,
+                agent_run.id,
+                item.get("event_type", "NODE"),
+                item.get("payload") or {},
+                node_name=item.get("node_name"),
+                tool_name=item.get("tool_name"),
+            )
+    else:
+        if input_data is not None:
+            await transcript_service.append_event(
+                session, agent_run.id, "INPUT", {"input_data": input_data}
+            )
+        if output_data is not None:
+            await transcript_service.append_event(
+                session, agent_run.id, "OUTPUT", {"output_data": output_data}
+            )
+        if error_message:
+            await transcript_service.append_event(
+                session, agent_run.id, "ERROR", {"error": error_message}
+            )
+    await transcript_service.finalize_ledger(session, agent_run.id)
     return agent_run, True
 
 
