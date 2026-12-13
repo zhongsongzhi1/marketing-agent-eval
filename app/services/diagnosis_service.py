@@ -495,10 +495,9 @@ async def create_regression_case_from_issue(
         evaluation_specs=specs,
         product_snapshot_id=run.product_snapshot_id,
         source="GENERATED",
+        approval_status="APPROVED",
         created_by="diagnosis_service",
     )
-    version.approval_status = "APPROVED"
-    await session.flush()
     for tag in dict.fromkeys(["regression", issue.issue_code, *(tags or [])]):
         if tag:
             await case_service.add_tag(session, case.id, tag)

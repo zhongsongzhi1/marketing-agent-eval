@@ -18,6 +18,9 @@ class ApprovalTransitionError(CaseServiceError):
     """只有待审核的用例版本可以流转审核状态。"""
 
 
+APPROVAL_TARGET_STATUSES = frozenset({"APPROVED", "REJECTED"})
+
+
 async def create_case(
     session: AsyncSession,
     *,
@@ -190,7 +193,17 @@ async def list_versions(
 async def set_approval_status(
     session: AsyncSession, case_version_id: int, approval_status: str
 ) -> EvalCaseVersion:
-    version = await session.get(EvalCaseVersion, case_version_id)
+    if approval_status not in APPROVAL_TARGET_STATUSES:
+        raise ApprovalTransitionError(
+            f"unsupported approval status {approval_status!r}, "
+            f"only {sorted(APPROVAL_TARGET_STATUSES)} allowed"
+        )
+    # 行锁串行化并发审核，避免两个审核请求都通过 PENDING 检查
+    version = await session.scalar(
+        select(EvalCaseVersion)
+        .where(EvalCaseVersion.id == case_version_id)
+        .with_for_update()
+    )
     if version is None:
         raise CaseNotFoundError(f"case version {case_version_id} not found")
     if version.approval_status != "PENDING":
