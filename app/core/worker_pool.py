@@ -12,31 +12,21 @@ import socket
 import uuid
 from collections.abc import Callable
 
-from sqlalchemy import func, or_, select, text
+from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agent.runner import AgentRunner, get_agent_runner
 from app.core.config import settings
 from app.core.database import AsyncSessionLocal
-from app.models import AgentRun, EvalCaseRun, EvalResult
+from app.models import EvalCaseRun, EvalResult
 from app.services.execution_service import InvalidRunStateError, execute_case_run
+from app.services.result_scope import NON_REPLAY_RESULT_SQL, exclude_replay_results
 from app.services.task_service import TaskServiceError, complete_task
 
 logger = logging.getLogger(__name__)
 
 ACTIVE_STATUSES = ("PENDING", "RUNNING")
 
-RUN_MODE_REPLAY = "REPLAY"
-
-
-def _exclude_replay_results():
-    # 回放结果复用源 case_run，不能用来判定用例已评测；离线结果 agent_run_id 为 NULL 需保留
-    return or_(
-        EvalResult.agent_run_id.is_(None),
-        EvalResult.agent_run_id.not_in(
-            select(AgentRun.id).where(AgentRun.run_mode == RUN_MODE_REPLAY)
-        ),
-    )
 
 CLAIM_SQL = text(
     """
@@ -241,7 +231,7 @@ class ExecutionWorkerPool:
                     .select_from(EvalResult)
                     .where(
                         EvalResult.case_run_id == row.case_run_id,
-                        _exclude_replay_results(),
+                        exclude_replay_results(),
                     )
                 )
                 if existing:
@@ -270,7 +260,7 @@ class ExecutionWorkerPool:
     ) -> None:
         await session.execute(
             text(
-                """
+                f"""
                 UPDATE eval_case_run
                 SET run_status = 'SUCCESS',
                     completed_at = COALESCE(completed_at, now()),
@@ -280,12 +270,7 @@ class ExecutionWorkerPool:
                   AND EXISTS (
                       SELECT 1 FROM eval_result r
                       WHERE r.case_run_id = :case_run_id
-                        AND (
-                            r.agent_run_id IS NULL
-                            OR r.agent_run_id NOT IN (
-                                SELECT id FROM agent_run WHERE run_mode = 'REPLAY'
-                            )
-                        )
+                        AND {NON_REPLAY_RESULT_SQL}
                   )
                 """
             ),

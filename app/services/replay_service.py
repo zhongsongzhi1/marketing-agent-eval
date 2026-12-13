@@ -10,7 +10,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agent.runner import AgentRunner
 from app.evaluation.evaluators import evaluate_specs
-from app.models import AgentRun, EvalCaseRun, EvalCaseVersion, EvalProductSnapshot, EvalResult
+from app.models import (
+    AgentRun,
+    EvalCaseRun,
+    EvalCaseVersion,
+    EvalProductSnapshot,
+    EvalResult,
+    EvalTask,
+)
 from app.services import execution_service, online_eval_service, transcript_service
 
 RUN_MODE_REPLAY = "REPLAY"
@@ -45,11 +52,12 @@ async def _load_product_data(session: AsyncSession, snapshot_id: int | None) -> 
 
 async def _resolve_specs(
     session: AsyncSession, source: AgentRun
-) -> tuple[dict, dict, dict, int | None]:
+) -> tuple[dict, dict, dict, int | None, dict]:
     """离线取用例版本评测规格，线上取默认规格。
 
-    返回 (specs, expected_facts, expected_params, product_snapshot_id)，
-    产品快照按 源运行 → 源 case_run → 用例版本 依次回退，与 execution_service 取法一致。
+    返回 (specs, expected_facts, expected_params, product_snapshot_id, task_config)，
+    产品快照按 源运行 → 源 case_run → 用例版本 依次回退，与 execution_service 取法一致；
+    task_config 为源任务 config_snapshot，回放未显式指定 config 时继承它。
     """
 
     if source.case_run_id is None:
@@ -58,7 +66,7 @@ async def _resolve_specs(
             raise RunNotReplayableError(
                 f"agent run {source.id} has no evaluation specs to replay"
             )
-        return specs, {}, {}, source.product_snapshot_id
+        return specs, {}, {}, source.product_snapshot_id, {}
     case_run = await session.get(EvalCaseRun, source.case_run_id)
     if case_run is None:
         raise RunNotReplayableError(f"case run {source.case_run_id} not found")
@@ -70,6 +78,7 @@ async def _resolve_specs(
         raise RunNotReplayableError(
             f"case version {case_version.id} has no evaluation specs to replay"
         )
+    task = await session.get(EvalTask, case_run.task_id)
     return (
         specs,
         dict(case_version.expected_facts or {}),
@@ -77,6 +86,7 @@ async def _resolve_specs(
         source.product_snapshot_id
         or case_run.product_snapshot_id
         or case_version.product_snapshot_id,
+        dict(task.config_snapshot or {}) if task is not None else {},
     )
 
 
@@ -97,14 +107,18 @@ async def replay_agent_run(
             f"agent run {source_agent_run_id} is {source.status}, only SUCCESS can be replayed"
         )
 
-    specs, expected_facts, expected_params, product_snapshot_id = await _resolve_specs(
-        session, source
+    specs, expected_facts, expected_params, product_snapshot_id, task_config = (
+        await _resolve_specs(session, source)
     )
     product_data = await _load_product_data(session, product_snapshot_id)
+    source_case_run_id = source.case_run_id
+    input_data = dict(source.input_data or {})
+    # 未显式传 config 时继承源任务配置，保证回放与历史执行使用同一套 Agent/Prompt 参数
+    resolved_config = dict(config) if config is not None else task_config
     started_at = datetime.now(timezone.utc)
     replay = AgentRun(
         run_code=f"REPLAY-{source.id}-{uuid.uuid4().hex[:8]}",
-        case_run_id=source.case_run_id,
+        case_run_id=source_case_run_id,
         source_run_id=source.id,
         run_mode=RUN_MODE_REPLAY,
         status="RUNNING",
@@ -113,29 +127,30 @@ async def replay_agent_run(
         model_version=source.model_version,
         rule_version=source.rule_version,
         product_snapshot_id=product_snapshot_id,
-        input_data=source.input_data,
+        input_data=input_data,
         started_at=started_at,
     )
     session.add(replay)
-    await session.flush()
-    resolved_config = config or {}
+    # 服务内显式提交：先把 RUNNING 落库再调外部 Agent，避免回放期间长期持有事务/连接
+    await session.commit()
     try:
-        await transcript_service.append_event(
-            session,
-            replay.id,
-            "INPUT",
-            {
-                "input_data": source.input_data or {},
-                "product_data": product_data,
-                "config": resolved_config,
-            },
-        )
-    except Exception:  # noqa: BLE001  账本写入失败不能阻断回放执行
+        async with session.begin_nested():
+            await transcript_service.append_event(
+                session,
+                replay.id,
+                "INPUT",
+                {
+                    "input_data": input_data,
+                    "product_data": product_data,
+                    "config": resolved_config,
+                },
+            )
+    except Exception:  # noqa: BLE001  账本写入失败不能阻断回放执行（SAVEPOINT 已回滚，外层事务可用）
         logger.warning("append INPUT event failed for agent run %s", replay.id, exc_info=True)
 
     try:
         run_result = await runner.run(
-            input_data=source.input_data or {},
+            input_data=input_data,
             product_data=product_data,
             config=resolved_config,
         )
@@ -146,14 +161,16 @@ async def replay_agent_run(
         replay.duration_ms = int((replay.completed_at - started_at).total_seconds() * 1000)
         await session.flush()
         try:
-            await transcript_service.append_event(
-                session, replay.id, "ERROR", {"error": str(exc)}
-            )
-            await transcript_service.finalize_ledger(session, replay.id)
+            async with session.begin_nested():
+                await transcript_service.append_event(
+                    session, replay.id, "ERROR", {"error": str(exc)}
+                )
+                await transcript_service.finalize_ledger(session, replay.id)
         except Exception:  # noqa: BLE001  账本故障不覆盖原始异常与 FAILED 状态
             logger.warning(
                 "append ERROR event failed for agent run %s", replay.id, exc_info=True
             )
+        await session.commit()
         return replay, []
 
     completed_at = datetime.now(timezone.utc)
@@ -164,17 +181,18 @@ async def replay_agent_run(
     replay.completed_at = completed_at
     replay.duration_ms = int((completed_at - started_at).total_seconds() * 1000)
     try:
-        await transcript_service.append_event(
-            session,
-            replay.id,
-            "OUTPUT",
-            {
-                "output_data": run_result.output_data,
-                "trace_id": run_result.trace_id,
-                "token_usage": run_result.token_usage,
-            },
-        )
-        await transcript_service.finalize_ledger(session, replay.id)
+        async with session.begin_nested():
+            await transcript_service.append_event(
+                session,
+                replay.id,
+                "OUTPUT",
+                {
+                    "output_data": run_result.output_data,
+                    "trace_id": run_result.trace_id,
+                    "token_usage": run_result.token_usage,
+                },
+            )
+            await transcript_service.finalize_ledger(session, replay.id)
     except Exception:  # noqa: BLE001  账本故障不改变回放成功结果
         logger.warning("append OUTPUT event failed for agent run %s", replay.id, exc_info=True)
 
@@ -182,7 +200,7 @@ async def replay_agent_run(
     evaluator_version = (
         await session.scalar(
             select(EvalResult.evaluator_version)
-            .where(EvalResult.agent_run_id == source.id)
+            .where(EvalResult.agent_run_id == source_agent_run_id)
             .order_by(EvalResult.id)
             .limit(1)
         )
@@ -192,14 +210,14 @@ async def replay_agent_run(
         "copy_text": execution_service._extract_copy_text(run_result.output_data),
         "expected_facts": expected_facts,
         "expected_params": expected_params,
-        "channel": (source.input_data or {}).get("channel"),
+        "channel": input_data.get("channel"),
         "product_data": product_data,
     }
     results: list[EvalResult] = []
     for outcome in await evaluate_specs(specs, context):
         evaluator_type = _evaluator_type(outcome.details)
         result = EvalResult(
-            case_run_id=source.case_run_id,
+            case_run_id=source_case_run_id,
             agent_run_id=replay.id,
             evaluator_name=f"{outcome.metric_name}_{evaluator_type.lower()}_evaluator",
             evaluator_type=evaluator_type,
@@ -211,7 +229,8 @@ async def replay_agent_run(
         )
         session.add(result)
         results.append(result)
-    await session.flush()
+    # 结果与最终状态一起落库（RUNNING 已在调用 Agent 前提交）
+    await session.commit()
     return replay, results
 
 
@@ -232,7 +251,7 @@ async def reproduce_results(
     agent_run = await session.get(AgentRun, agent_run_id)
     if agent_run is None:
         raise SourceRunNotFoundError(f"agent run {agent_run_id} not found")
-    if not agent_run.output_data:
+    if agent_run.output_data is None:
         raise RunNotReplayableError(
             f"agent run {agent_run_id} has no output_data to reproduce"
         )
@@ -245,7 +264,7 @@ async def reproduce_results(
     if not stored:
         raise RunNotReplayableError(f"agent run {agent_run_id} has no stored results")
 
-    specs, expected_facts, expected_params, product_snapshot_id = await _resolve_specs(
+    specs, expected_facts, expected_params, product_snapshot_id, _ = await _resolve_specs(
         session, agent_run
     )
     stored_metrics = {item.metric_name for item in stored}

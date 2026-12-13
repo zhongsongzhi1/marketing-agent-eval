@@ -4,7 +4,7 @@ from decimal import Decimal
 import pytest
 from sqlalchemy import func, select, text
 
-from app.agent.runner import StaticAgentRunner
+from app.agent.runner import AgentRunResult, StaticAgentRunner
 from app.core.database import AsyncSessionLocal
 from app.evaluation import llm_judge
 from app.evaluation.llm_judge import JudgeVerdict
@@ -22,6 +22,17 @@ class FailingRunner:
 
     async def run(self, *, input_data, product_data, config):
         raise RuntimeError("agent exploded")
+
+
+class RecordingRunner:
+    """记录收到的 config，用于验证回放继承源任务配置。"""
+
+    def __init__(self) -> None:
+        self.configs: list[dict] = []
+
+    async def run(self, *, input_data, product_data, config):
+        self.configs.append(dict(config))
+        return AgentRunResult(output_data={"draft": "装修贷款年化 3.6%"})
 
 
 def _passing_judge(monkeypatch) -> None:
@@ -47,7 +58,7 @@ async def _cleanup() -> None:
 
 async def _result_sets() -> tuple[int, int]:
     async with AsyncSessionLocal() as session:
-        task = EvalTask(task_code=f"REPLAY-TEST-TASK-{uuid.uuid4().hex[:8]}", task_name="回放任务", evaluation_mode="OFFLINE", status="RUNNING")
+        task = EvalTask(task_code=f"REPLAY-TEST-TASK-{uuid.uuid4().hex[:8]}", task_name="回放任务", evaluation_mode="OFFLINE", status="RUNNING", config_snapshot={"variant_index": 2, "agent": {"version": "A1"}})
         case = EvalCase(case_code=f"REPLAY-TEST-CASE-{uuid.uuid4().hex[:8]}", case_name="回放用例", category="CONTENT_QUALITY")
         session.add_all([task, case])
         await session.flush()
@@ -123,9 +134,10 @@ async def test_replay_runner_failure_records_failed_run(monkeypatch) -> None:
     _passing_judge(monkeypatch)
     _, online_id = await _result_sets()
     try:
+        replay_id = None
         async with AsyncSessionLocal() as session:
             replay, results = await replay_service.replay_agent_run(session, online_id, FailingRunner())
-            await session.commit()
+            replay_id = replay.id
             assert (replay.run_mode, replay.status) == ("REPLAY", "FAILED")
             assert "agent exploded" in replay.error_message
             assert results == []
@@ -134,6 +146,69 @@ async def test_replay_runner_failure_records_failed_run(monkeypatch) -> None:
             assert replay.ledger_hash == transcript_service.compute_ledger_hash(events)
             stored = await session.scalar(select(func.count()).select_from(EvalResult).where(EvalResult.agent_run_id == replay.id))
             assert stored == 0
+        # 服务内已提交 FAILED，因此新 session 能直接查到（不依赖调用方再 commit）
+        async with AsyncSessionLocal() as session:
+            persisted = await session.get(AgentRun, replay_id)
+            assert (persisted.run_mode, persisted.status) == ("REPLAY", "FAILED")
+            assert "agent exploded" in persisted.error_message
+    finally:
+        await _cleanup()
+
+
+async def test_replay_inherits_source_task_config(monkeypatch) -> None:
+    """未显式传 config 时，回放继承源运行所属任务的 config_snapshot。"""
+
+    _passing_judge(monkeypatch)
+    case_run_id, _ = await _result_sets()
+    try:
+        async with AsyncSessionLocal() as session:
+            offline = AgentRun(run_code=f"ONLINE-REPLAY-CFG-{uuid.uuid4().hex[:8]}", case_run_id=case_run_id, run_mode="EVALUATION", status="SUCCESS", input_data={"channel": "SMS"}, output_data={"draft": "装修贷款年化 3.6%"})
+            session.add(offline)
+            await session.commit()
+            offline_id = offline.id
+
+        inherited = RecordingRunner()
+        async with AsyncSessionLocal() as session:
+            await replay_service.replay_agent_run(session, offline_id, inherited)
+        assert inherited.configs == [{"variant_index": 2, "agent": {"version": "A1"}}]
+
+        overridden = RecordingRunner()
+        async with AsyncSessionLocal() as session:
+            await replay_service.replay_agent_run(session, offline_id, overridden, config={"variant_index": 9})
+        assert overridden.configs == [{"variant_index": 9}]
+    finally:
+        await _cleanup()
+
+
+async def test_replay_survives_ledger_database_error(monkeypatch) -> None:
+    """账本写入抛真实数据库错误时，SAVEPOINT 回滚保证外层事务仍可用。"""
+
+    _passing_judge(monkeypatch)
+    _, online_id = await _result_sets()
+
+    async def _broken(session, *args, **kwargs):
+        # 真实 SQL 错误会污染当前事务，只有 SAVEPOINT 隔离才能让外层继续提交
+        await session.execute(text("select 1 / 0"))
+
+    monkeypatch.setattr(replay_service.transcript_service, "append_event", _broken)
+    try:
+        async with AsyncSessionLocal() as session:
+            replay, results = await replay_service.replay_agent_run(
+                session, online_id, StaticAgentRunner({"draft": "装修贷款年化 3.6%"})
+            )
+            await session.flush()
+            assert await session.scalar(text("select 1")) == 1
+            await session.commit()
+            assert (replay.run_mode, replay.status) == ("REPLAY", "SUCCESS")
+            assert results
+            replay_id = replay.id
+        async with AsyncSessionLocal() as session:
+            persisted = await session.get(AgentRun, replay_id)
+            assert persisted.status == "SUCCESS"
+            stored = await session.scalar(
+                select(func.count()).select_from(EvalResult).where(EvalResult.agent_run_id == replay_id)
+            )
+            assert stored == len(results)
     finally:
         await _cleanup()
 

@@ -19,10 +19,9 @@ from app.models import (
     EvalTask,
 )
 from app.services import transcript_service
+from app.services.result_scope import exclude_replay_results
 
 COPY_TEXT_KEYS = ("draft", "copy", "text", "sms", "content")
-
-RUN_MODE_REPLAY = "REPLAY"
 
 logger = logging.getLogger(__name__)
 
@@ -37,16 +36,6 @@ class ExecutionNotFoundError(ExecutionError):
 
 class InvalidRunStateError(ExecutionError):
     pass
-
-
-def _exclude_replay_results():
-    # 回放结果复用源 case_run，判定是否已评测时必须排除；离线结果 agent_run_id 为 NULL 需保留
-    return or_(
-        EvalResult.agent_run_id.is_(None),
-        EvalResult.agent_run_id.not_in(
-            select(AgentRun.id).where(AgentRun.run_mode == RUN_MODE_REPLAY)
-        ),
-    )
 
 
 def _extract_copy_text(output_data: dict | None) -> str:
@@ -87,7 +76,7 @@ async def execute_case_run(
     existing_results = await session.scalar(
         select(func.count())
         .select_from(EvalResult)
-        .where(EvalResult.case_run_id == case_run_id, _exclude_replay_results())
+        .where(EvalResult.case_run_id == case_run_id, exclude_replay_results())
     )
     if existing_results:
         raise InvalidRunStateError(f"case run {case_run_id} already has evaluation results")
@@ -124,17 +113,18 @@ async def execute_case_run(
     await session.flush()
 
     try:
-        await transcript_service.append_event(
-            session,
-            agent_run.id,
-            "INPUT",
-            {
-                "input_data": case_run.input_data or {},
-                "product_data": product_data,
-                "config": task.config_snapshot or {},
-            },
-        )
-    except Exception:  # noqa: BLE001  账本写入失败不能阻断评测执行
+        async with session.begin_nested():
+            await transcript_service.append_event(
+                session,
+                agent_run.id,
+                "INPUT",
+                {
+                    "input_data": case_run.input_data or {},
+                    "product_data": product_data,
+                    "config": task.config_snapshot or {},
+                },
+            )
+    except Exception:  # noqa: BLE001  账本写入失败不能阻断评测执行（SAVEPOINT 已回滚，外层事务可用）
         logger.warning("append INPUT event failed for agent run %s", agent_run.id, exc_info=True)
 
     try:
@@ -158,10 +148,11 @@ async def execute_case_run(
         await session.flush()
 
         try:
-            await transcript_service.append_event(
-                session, agent_run.id, "ERROR", {"error": str(exc)}
-            )
-            await transcript_service.finalize_ledger(session, agent_run.id)
+            async with session.begin_nested():
+                await transcript_service.append_event(
+                    session, agent_run.id, "ERROR", {"error": str(exc)}
+                )
+                await transcript_service.finalize_ledger(session, agent_run.id)
         except Exception:  # noqa: BLE001  账本故障不覆盖原始异常与 FAILED 状态
             logger.warning(
                 "append ERROR event failed for agent run %s", agent_run.id, exc_info=True
@@ -177,17 +168,18 @@ async def execute_case_run(
     agent_run.duration_ms = _duration_ms(started_at, completed_at)
 
     try:
-        await transcript_service.append_event(
-            session,
-            agent_run.id,
-            "OUTPUT",
-            {
-                "output_data": run_result.output_data,
-                "trace_id": run_result.trace_id,
-                "token_usage": run_result.token_usage,
-            },
-        )
-        await transcript_service.finalize_ledger(session, agent_run.id)
+        async with session.begin_nested():
+            await transcript_service.append_event(
+                session,
+                agent_run.id,
+                "OUTPUT",
+                {
+                    "output_data": run_result.output_data,
+                    "trace_id": run_result.trace_id,
+                    "token_usage": run_result.token_usage,
+                },
+            )
+            await transcript_service.finalize_ledger(session, agent_run.id)
     except Exception:  # noqa: BLE001  账本故障不改变评测成功结果
         logger.warning("append OUTPUT event failed for agent run %s", agent_run.id, exc_info=True)
 
@@ -232,7 +224,7 @@ async def list_case_run_results(
         raise ExecutionNotFoundError(f"case run {case_run_id} not found in task {task_id}")
     result = await session.execute(
         select(EvalResult)
-        .where(EvalResult.case_run_id == case_run_id, _exclude_replay_results())
+        .where(EvalResult.case_run_id == case_run_id, exclude_replay_results())
         .order_by(EvalResult.id)
     )
     return list(result.scalars().all())

@@ -97,8 +97,8 @@ async def get_run_transcript(agent_run_id: int, db: AsyncSession = Depends(get_d
 @router.post("/{agent_run_id}/replay", status_code=201)
 async def replay_run(agent_run_id: int, payload: ReplayRequest | None = None, db: AsyncSession = Depends(get_db), runner: AgentRunner = Depends(get_agent_runner)):
     try:
+        # RUNNING 与最终状态的提交由 replay_service 负责，避免回放期间长事务
         replay, results = await replay_service.replay_agent_run(db, agent_run_id, runner, config=payload.config if payload else None)
-        await db.commit()
     except replay_service.SourceRunNotFoundError as exc:
         await db.rollback()
         raise HTTPException(status_code=404, detail=str(exc))

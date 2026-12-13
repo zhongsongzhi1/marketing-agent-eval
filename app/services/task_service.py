@@ -13,6 +13,7 @@ from app.models import (
     EvalTask,
     EvalTaskDataset,
 )
+from app.services.result_scope import NON_REPLAY_RESULT_SQL
 
 STATUS_PENDING = "PENDING"
 STATUS_RUNNING = "RUNNING"
@@ -22,12 +23,6 @@ STATUS_CANCELLED = "CANCELLED"
 
 GATE_PASSED = "PASSED"
 GATE_BLOCKED = "BLOCKED"
-
-# 回放结果复用源运行的 case_run，聚合时必须排除；离线结果可能没有 agent_run_id，NULL 必须保留
-NON_REPLAY_RESULT_SQL = (
-    "(r.agent_run_id is null or r.agent_run_id not in "
-    "(select id from agent_run where run_mode = 'REPLAY'))"
-)
 
 
 class TaskServiceError(ValueError):

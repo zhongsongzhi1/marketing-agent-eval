@@ -58,6 +58,7 @@ async def test_ledger_schema_and_service() -> None:
             ledger = await transcript_service.finalize_ledger(session, run_id)
             await session.commit()
             assert [event.sequence for event in events] == [1, 2]
+            assert [event.sequence for event in await transcript_service.list_events(session, run_id, limit=1)] == [2]
             assert ledger == transcript_service.compute_ledger_hash(events)
             assert await session.scalar(text("select ledger_hash from agent_run where id=:i"), {"i": run_id}) == ledger
             with pytest.raises(transcript_service.AgentRunNotFoundError):

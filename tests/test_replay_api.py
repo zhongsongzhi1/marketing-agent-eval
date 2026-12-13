@@ -74,11 +74,13 @@ async def test_events_and_transcript_endpoints(client) -> None:
     resp = await client.get(f"/runs/{agent_run_id}/events")
     assert resp.status_code == 200
     assert [item["event_type"] for item in resp.json()] == ["INPUT", "OUTPUT"]
-    assert len((await client.get(f"/runs/{agent_run_id}/events?limit=1")).json()) == 1
+    # limit 语义是「最后 N 条」且仍按 sequence 升序返回
+    assert [item["sequence"] for item in (await client.get(f"/runs/{agent_run_id}/events?limit=1")).json()] == [2]
 
     resp = await client.post(f"/runs/{agent_run_id}/events", json={"event_type": "NODE", "payload": {"node": "rewrite"}, "node_name": "rewrite"})
     assert resp.status_code == 201
     assert resp.json()["sequence"] == 3
+    assert [item["sequence"] for item in (await client.get(f"/runs/{agent_run_id}/events?limit=2")).json()] == [2, 3]
 
     body = (await client.get(f"/runs/{agent_run_id}/transcript")).json()
     assert body["agent_run"]["id"] == agent_run_id
@@ -98,6 +100,11 @@ async def test_event_append_conflict_and_validation(client, monkeypatch) -> None
 
     resp = await client.post(f"/runs/{agent_run_id}/events", json={"event_type": "NODE", "payload": "not-a-dict"})
     assert resp.status_code == 422
+
+    # 账本 payload 规范化 JSON 超过 64KB 必须拒绝
+    resp = await client.post(f"/runs/{agent_run_id}/events", json={"event_type": "NODE", "payload": {"blob": "x" * 70000}})
+    assert resp.status_code == 400
+    assert "payload too large" in resp.json()["detail"]
 
     async def _conflict(*args, **kwargs):
         raise IntegrityError("insert into agent_event", {}, Exception("duplicate key"))

@@ -2,11 +2,10 @@
 
 from decimal import Decimal
 
-from sqlalchemy import or_, select
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import (
-    AgentRun,
     EvalCase,
     EvalCaseRun,
     EvalCaseVersion,
@@ -14,6 +13,7 @@ from app.models import (
     EvalTask,
     EvalTaskDataset,
 )
+from app.services.result_scope import exclude_replay_results
 
 VERDICT_REGRESSED = "REGRESSED"
 VERDICT_IMPROVED = "IMPROVED"
@@ -22,9 +22,6 @@ VERDICT_UNCHANGED = "UNCHANGED"
 CASE_PASSED = "PASSED"
 CASE_FAILED = "FAILED"
 CASE_NO_RESULT = "NO_RESULT"
-
-# 历史回放复用源运行的 case_run，趋势对比必须排除，避免覆盖历史结论
-RUN_MODE_REPLAY = "REPLAY"
 
 
 class TrendNotFoundError(ValueError):
@@ -99,15 +96,7 @@ async def _collect(session: AsyncSession, task_id: int) -> dict:
                     EvalResult.status,
                 ).where(
                     EvalResult.case_run_id.in_([run.id for run in runs]),
-                    # 离线结果可能没有 agent_run_id，NULL 必须保留
-                    or_(
-                        EvalResult.agent_run_id.is_(None),
-                        EvalResult.agent_run_id.not_in(
-                            select(AgentRun.id).where(
-                                AgentRun.run_mode == RUN_MODE_REPLAY
-                            )
-                        ),
-                    ),
+                    exclude_replay_results(),
                 )
             )
         ).all()
