@@ -1,0 +1,84 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>线上质量报告</title>
+<style>
+:root{--ink:#111827;--muted:#6b7280;--line:#e5e7eb;--bg:#f9fafb;
+--pass:#15803d;--pass-bg:#ecfdf3;--fail:#b91c1c;--fail-bg:#fef2f2;
+--warn:#b45309;--warn-bg:#fffbeb;--brand:#1d4ed8;}
+*{box-sizing:border-box}
+body{margin:0;padding:32px;background:var(--bg);color:var(--ink);
+font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
+font-size:14px;line-height:1.6}
+.wrap{max-width:1080px;margin:0 auto}
+header{background:#fff;border:1px solid var(--line);border-radius:12px;padding:24px 28px;margin-bottom:20px}
+h1{font-size:22px;margin:0 0 6px}
+h2{font-size:16px;margin:0 0 14px}
+.sub{color:var(--muted);font-size:13px}
+.badges{margin-top:12px;display:flex;gap:8px;flex-wrap:wrap}
+.badge{display:inline-block;padding:2px 10px;border-radius:999px;font-size:12px;font-weight:600}
+.badge.ok{color:var(--pass);background:var(--pass-bg)}
+.badge.bad{color:var(--fail);background:var(--fail-bg)}
+.badge.mid{color:var(--warn);background:var(--warn-bg)}
+.badge.neutral{color:var(--muted);background:#f3f4f6}
+.cards{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-bottom:20px}
+.card{background:#fff;border:1px solid var(--line);border-radius:12px;padding:16px 18px}
+.card .k{color:var(--muted);font-size:12px}
+.card .v{font-size:24px;font-weight:700;margin-top:4px}
+section{background:#fff;border:1px solid var(--line);border-radius:12px;padding:22px 26px;margin-bottom:20px}
+table{width:100%;border-collapse:collapse;font-size:13px}
+th,td{text-align:left;padding:8px 10px;border-bottom:1px solid var(--line);vertical-align:top}
+th{color:var(--muted);font-weight:600;font-size:12px;background:#fbfbfc}
+tr:last-child td{border-bottom:none}
+.mono{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:12px}
+.grid{display:grid;grid-template-columns:repeat(3,1fr);gap:10px 24px;font-size:13px}
+.grid div b{display:block;color:var(--muted);font-weight:600;font-size:12px}
+pre{background:#0f172a;color:#e2e8f0;padding:12px 14px;border-radius:8px;overflow:auto;
+font-size:12px;line-height:1.5;margin:8px 0 0}
+.pill-pass{color:var(--pass);font-weight:700}
+.pill-fail{color:var(--fail);font-weight:700}
+.pill-warn{color:var(--warn);font-weight:700}
+details{margin-top:10px}
+summary{cursor:pointer;color:var(--brand);font-size:13px;outline:none}
+.case{border:1px solid var(--line);border-radius:10px;padding:14px 16px;margin-bottom:12px}
+.case.failed{border-color:#fecaca;background:#fffafa}
+.case h3{margin:0 0 4px;font-size:14px}
+.bar{height:6px;background:#eef2f7;border-radius:999px;overflow:hidden;margin-top:6px;min-width:80px}
+.bar span{display:block;height:100%;background:var(--brand)}
+footer{color:var(--muted);font-size:12px;text-align:center;padding:8px 0 24px}
+@media print{body{background:#fff;padding:0}section,header,.card{break-inside:avoid}}
+</style></head>
+<body><div class="wrap">
+<header>
+<h1>线上质量报告</h1>
+<div class="sub">时间窗 2026-12-12T06:22:32.350730+00:00 ~ 至今 · 生成于 2026-12-13T06:22:32.395463+00:00</div>
+<div class="badges">
+<span class="badge mid">整体通过率 50.0%</span>
+<span class="badge neutral">已评测运行 1</span>
+<span class="badge bad">失败运行 1</span>
+<span class="badge neutral">指标错误 0</span>
+</div>
+</header>
+<div class="cards">
+<div class="card"><div class="k">已评测运行</div><div class="v">1</div></div>
+<div class="card"><div class="k">通过率</div><div class="v">50.0%</div></div>
+<div class="card"><div class="k">失败运行</div><div class="v" style="color:var(--fail)">1</div></div>
+<div class="card"><div class="k">评测结果数</div><div class="v">2</div></div>
+</div>
+<section><h2>指标通过率</h2><table><thead><tr><th>指标</th><th>通过</th><th>失败</th><th>错误</th><th>通过率</th><th></th></tr></thead><tbody><tr><td>content_quality</td><td>0</td><td>1</td><td>0</td><td>0.0%</td><td><div class='bar'><span style='width:0.0%'></span></div></td></tr><tr><td>marketing_compliance</td><td>1</td><td>0</td><td>0</td><td>100.0%</td><td><div class='bar'><span style='width:100.0%'></span></div></td></tr></tbody></table></section>
+<section><h2>按 product_code 切片</h2><table><thead><tr><th>取值</th><th>通过</th><th>失败</th><th>错误</th><th>结果数</th><th>通过率</th><th></th></tr></thead><tbody><tr><td>HOUSE_DECOR_001</td><td>1</td><td>1</td><td>0</td><td>2</td><td>50.0%</td><td><div class='bar'><span style='width:50.0%'></span></div></td></tr></tbody></table></section>
+<section><h2>按天走势</h2><table><thead><tr><th>日期</th><th>通过</th><th>失败</th><th>错误</th><th>通过率</th><th></th></tr></thead><tbody><tr><td>2026-12-13</td><td>1</td><td>1</td><td>0</td><td>50.0%</td><td><div class='bar'><span style='width:50.0%'></span></div></td></tr></tbody></table></section>
+<section><h2>失败运行（优先排查）</h2><div class='case failed'><h3>PROD-DEMO-20261213060615</h3><p class='sub'>2026-12-13T06:06:15.989208+00:00 · HOUSE_DECOR_001 · WeChat · 城市白领，新房装修急用资金 · 耗时 - ms · trace wf_1797141960891_5fa5033a</p><div class='mono' style='white-space:pre-wrap;margin-top:8px'>📊新房装修资金规划，家庭装修贷款为您提供稳健支持。年化利率3.600000%起，最高可贷500000.00，透明费率+专属顾问，全程合规保障。💼数据清晰，流程安心，让每一笔支出都精准到位。⚖️理性借贷，量力而行。</div><details open><summary>评测明细与证据</summary><table><thead><tr><th>指标</th><th>结论</th><th>分数</th><th>评测器</th><th>证据</th></tr></thead><tbody><tr><td>content_quality</td><td><span class="pill-fail">FAIL</span></td><td>0.6000</td><td>content_quality_llm_evaluator/LLM</td><td><details><summary>证据</summary><pre>{
+  &quot;reason&quot;: &quot;存在数字冗余（如&#x27;3.600000%&#x27;应简化为&#x27;3.6%&#x27;，&#x27;500000.00&#x27;应为&#x27;50万元&#x27;），&#x27;💼数据清晰，流程安心&#x27;与前文&#x27;透明费率+专属顾问，全程合规保障&#x27;语义重复，且&#x27;📊&#x27;&#x27;⚖️&#x27;等符号堆砌影响专业性与通顺度，结构略显松散，未形成完整起承转合，不宜直接投放。&quot;,
+  &quot;rubric&quot;: &quot;文案是否通顺、无歧义、无重复啰嗦，结构完整可直接投放。&quot;,
+  &quot;evaluator&quot;: &quot;llm&quot;
+}</pre></details></td></tr><tr><td>marketing_compliance</td><td><span class="pill-pass">PASS</span></td><td>1.0000</td><td>marketing_compliance_rule_evaluator/RULE</td><td><details><summary>证据</summary><pre>{
+  &quot;reason&quot;: &quot;未命中违规表达&quot;,
+  &quot;evaluator&quot;: &quot;rule&quot;,
+  &quot;rule_code&quot;: &quot;RISK_001&quot;,
+  &quot;risk_level&quot;: null,
+  &quot;matched_content&quot;: []
+}</pre></details></td></tr></tbody></table></details></div></section>
+<section><h2>已评测运行（最近 1 条）</h2><table><thead><tr><th>运行</th><th>时间</th><th>结论</th><th>失败指标</th><th>Trace</th></tr></thead><tbody><tr><td>PROD-DEMO-20261213060615</td><td>2026-12-13T06:06:15.989208+00:00</td><td><span class="pill-fail">FAILED</span></td><td>content_quality</td><td>wf_1797141960891_5fa5033a</td></tr></tbody></table></section>
+<footer>Marketing Agent Evaluation · 线上质量报告为静态文件，可直接归档或发给业务方</footer>
+</div></body></html>

@@ -1,0 +1,28 @@
+[project]
+name = "marketing-agent-eval"
+version = "0.1.0"
+description = "面向贷款营销文案 Agent 的业务质量评测系统"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi",
+    "uvicorn[standard]",
+    "sqlalchemy[asyncio]>=2.0",
+    "asyncpg",
+    "alembic",
+    "pydantic-settings",
+    "httpx>=0.29.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest",
+    "pytest-asyncio",
+    "httpx",
+]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+# 全局 async engine 绑定连接池，所有测试共用同一个 event loop
+asyncio_default_fixture_loop_scope = "session"
+asyncio_default_test_loop_scope = "session"
+testpaths = ["tests"]

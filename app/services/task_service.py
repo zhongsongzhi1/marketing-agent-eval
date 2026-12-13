@@ -1,0 +1,282 @@
+"""评测任务服务：创建任务时按数据集版本生成 Case Run，状态与计数按事务边界收敛。"""
+
+from datetime import datetime, timezone
+
+from sqlalchemy import func, select, text, update
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.models import (
+    EvalCaseRun,
+    EvalCaseVersion,
+    EvalDatasetVersion,
+    EvalDatasetVersionCase,
+    EvalTask,
+    EvalTaskDataset,
+)
+
+STATUS_PENDING = "PENDING"
+STATUS_RUNNING = "RUNNING"
+STATUS_SUCCESS = "SUCCESS"
+STATUS_FAILED = "FAILED"
+STATUS_CANCELLED = "CANCELLED"
+
+GATE_PASSED = "PASSED"
+GATE_BLOCKED = "BLOCKED"
+
+
+class TaskServiceError(ValueError):
+    """业务规则错误，API 层据此映射为 4xx。"""
+
+
+class TaskNotFoundError(TaskServiceError):
+    pass
+
+
+class DatasetVersionNotPublishedError(TaskServiceError):
+    pass
+
+
+class InvalidTaskStateError(TaskServiceError):
+    pass
+
+
+async def create_task(
+    session: AsyncSession,
+    *,
+    task_code: str,
+    task_name: str,
+    evaluation_mode: str,
+    dataset_version_ids: list[int],
+    config_snapshot: dict,
+    agent_version: str | None = None,
+    workflow_commit: str | None = None,
+    prompt_version: str | None = None,
+    model_version: str | None = None,
+    rule_version: str | None = None,
+    evaluator_version: str | None = None,
+    created_by: str | None = None,
+) -> EvalTask:
+    """在同一个事务里创建任务、任务-数据集关联与全部 Case Run。"""
+
+    versions: list[EvalDatasetVersion] = []
+    for version_id in dataset_version_ids:
+        version = await session.get(EvalDatasetVersion, version_id)
+        if version is None:
+            raise TaskNotFoundError(f"dataset version {version_id} not found")
+        if version.status != "PUBLISHED":
+            raise DatasetVersionNotPublishedError(
+                f"dataset version {version_id} is {version.status}, only PUBLISHED is evaluable"
+            )
+        versions.append(version)
+
+    task = EvalTask(
+        task_code=task_code,
+        task_name=task_name,
+        evaluation_mode=evaluation_mode,
+        agent_version=agent_version,
+        workflow_commit=workflow_commit,
+        prompt_version=prompt_version,
+        model_version=model_version,
+        rule_version=rule_version,
+        evaluator_version=evaluator_version,
+        config_snapshot=config_snapshot,
+        created_by=created_by,
+    )
+    session.add(task)
+    await session.flush()
+
+    total_cases = 0
+    for version in versions:
+        rows = (
+            await session.execute(
+                select(
+                    EvalDatasetVersionCase.case_version_id,
+                    EvalDatasetVersionCase.sequence,
+                    EvalCaseVersion.input_data,
+                    EvalCaseVersion.product_snapshot_id,
+                )
+                .join(
+                    EvalCaseVersion,
+                    EvalCaseVersion.id == EvalDatasetVersionCase.case_version_id,
+                )
+                .where(EvalDatasetVersionCase.dataset_version_id == version.id)
+                .order_by(
+                    EvalDatasetVersionCase.sequence,
+                    EvalDatasetVersionCase.case_version_id,
+                )
+            )
+        ).all()
+
+        session.add(
+            EvalTaskDataset(
+                task_id=task.id,
+                dataset_version_id=version.id,
+                case_count=len(rows),
+            )
+        )
+        for row in rows:
+            session.add(
+                EvalCaseRun(
+                    task_id=task.id,
+                    case_version_id=row.case_version_id,
+                    attempt_no=1,
+                    input_data=row.input_data,
+                    product_snapshot_id=row.product_snapshot_id,
+                )
+            )
+        total_cases += len(rows)
+
+    task.total_cases = total_cases
+    await session.flush()
+    return task
+
+
+async def get_task(session: AsyncSession, task_id: int) -> EvalTask:
+    task = await session.get(EvalTask, task_id)
+    if task is None:
+        raise TaskNotFoundError(f"task {task_id} not found")
+    return task
+
+
+async def list_tasks(
+    session: AsyncSession,
+    *,
+    evaluation_mode: str | None = None,
+    status: str | None = None,
+    limit: int = 20,
+    offset: int = 0,
+) -> list[EvalTask]:
+    statement = select(EvalTask)
+    if evaluation_mode is not None:
+        statement = statement.where(EvalTask.evaluation_mode == evaluation_mode)
+    if status is not None:
+        statement = statement.where(EvalTask.status == status)
+    result = await session.execute(
+        statement.order_by(EvalTask.id.desc()).limit(limit).offset(offset)
+    )
+    return list(result.scalars().all())
+
+
+async def list_task_datasets(
+    session: AsyncSession, task_id: int
+) -> list[EvalTaskDataset]:
+    await get_task(session, task_id)
+    result = await session.execute(
+        select(EvalTaskDataset)
+        .where(EvalTaskDataset.task_id == task_id)
+        .order_by(EvalTaskDataset.id)
+    )
+    return list(result.scalars().all())
+
+
+async def list_case_runs(
+    session: AsyncSession,
+    task_id: int,
+    *,
+    run_status: str | None = None,
+    limit: int = 100,
+    offset: int = 0,
+) -> list[EvalCaseRun]:
+    await get_task(session, task_id)
+    statement = select(EvalCaseRun).where(EvalCaseRun.task_id == task_id)
+    if run_status is not None:
+        statement = statement.where(EvalCaseRun.run_status == run_status)
+    result = await session.execute(
+        statement.order_by(EvalCaseRun.id).limit(limit).offset(offset)
+    )
+    return list(result.scalars().all())
+
+
+async def start_task(session: AsyncSession, task_id: int) -> EvalTask:
+    """PENDING -> RUNNING，重复启动返回状态冲突。"""
+
+    result = await session.execute(
+        update(EvalTask)
+        .where(EvalTask.id == task_id, EvalTask.status == STATUS_PENDING)
+        .values(status=STATUS_RUNNING, started_at=datetime.now(timezone.utc))
+    )
+    if result.rowcount == 0:
+        task = await get_task(session, task_id)
+        raise InvalidTaskStateError(
+            f"task {task_id} is {task.status}, only PENDING can start"
+        )
+    return await get_task(session, task_id)
+
+
+async def complete_task(session: AsyncSession, task_id: int) -> EvalTask:
+    """RUNNING -> 终态，一次性写入聚合计数与门禁结果。"""
+
+    task = await get_task(session, task_id)
+    if task.status != STATUS_RUNNING:
+        raise InvalidTaskStateError(
+            f"task {task_id} is {task.status}, only RUNNING can complete"
+        )
+
+    status_counts = (
+        await session.execute(
+            select(EvalCaseRun.run_status, func.count())
+            .where(EvalCaseRun.task_id == task_id)
+            .group_by(EvalCaseRun.run_status)
+        )
+    ).all()
+    counts = {row[0]: row[1] for row in status_counts}
+    total_cases = sum(counts.values())
+    success_cases = counts.get(STATUS_SUCCESS, 0)
+    failed_cases = counts.get(STATUS_FAILED, 0) + counts.get("TIMEOUT", 0)
+
+    passed_cases = await session.scalar(
+        text(
+            """
+            select count(*) from (
+                select r.case_run_id
+                from eval_result r
+                join eval_case_run cr on cr.id = r.case_run_id
+                where cr.task_id = :task_id
+                group by r.case_run_id
+                having bool_and(r.status = 'PASS')
+            ) t
+            """
+        ),
+        {"task_id": task_id},
+    )
+    has_failure = await session.scalar(
+        text(
+            """
+            select exists (
+                select 1 from eval_result r
+                join eval_case_run cr on cr.id = r.case_run_id
+                where cr.task_id = :task_id and r.status = 'FAIL'
+            )
+            """
+        ),
+        {"task_id": task_id},
+    )
+
+    final_status = STATUS_FAILED if failed_cases else STATUS_SUCCESS
+    gate_status = None
+    if passed_cases or has_failure:
+        gate_status = GATE_BLOCKED if has_failure else GATE_PASSED
+
+    result = await session.execute(
+        update(EvalTask)
+        .where(EvalTask.id == task_id, EvalTask.status == STATUS_RUNNING)
+        .values(
+            status=final_status,
+            completed_at=datetime.now(timezone.utc),
+            total_cases=total_cases,
+            success_cases=success_cases,
+            failed_cases=failed_cases,
+            passed_cases=passed_cases or 0,
+            gate_status=gate_status,
+        )
+    )
+    if result.rowcount == 0:
+        raise InvalidTaskStateError(f"task {task_id} is no longer RUNNING")
+
+    # UPDATE 走的是 Core 语句，强制从库里重新加载，避免返回过期的 ORM 属性
+    refreshed = await session.execute(
+        select(EvalTask)
+        .where(EvalTask.id == task_id)
+        .execution_options(populate_existing=True)
+    )
+    return refreshed.scalar_one()

@@ -1,0 +1,93 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DEMO-TASK-1 评测报告</title>
+<style>
+:root{--ink:#111827;--muted:#6b7280;--line:#e5e7eb;--bg:#f9fafb;
+--pass:#15803d;--pass-bg:#ecfdf3;--fail:#b91c1c;--fail-bg:#fef2f2;
+--warn:#b45309;--warn-bg:#fffbeb;--brand:#1d4ed8;}
+*{box-sizing:border-box}
+body{margin:0;padding:32px;background:var(--bg);color:var(--ink);
+font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
+font-size:14px;line-height:1.6}
+.wrap{max-width:1080px;margin:0 auto}
+header{background:#fff;border:1px solid var(--line);border-radius:12px;padding:24px 28px;margin-bottom:20px}
+h1{font-size:22px;margin:0 0 6px}
+h2{font-size:16px;margin:0 0 14px}
+.sub{color:var(--muted);font-size:13px}
+.badges{margin-top:12px;display:flex;gap:8px;flex-wrap:wrap}
+.badge{display:inline-block;padding:2px 10px;border-radius:999px;font-size:12px;font-weight:600}
+.badge.ok{color:var(--pass);background:var(--pass-bg)}
+.badge.bad{color:var(--fail);background:var(--fail-bg)}
+.badge.mid{color:var(--warn);background:var(--warn-bg)}
+.badge.neutral{color:var(--muted);background:#f3f4f6}
+.cards{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-bottom:20px}
+.card{background:#fff;border:1px solid var(--line);border-radius:12px;padding:16px 18px}
+.card .k{color:var(--muted);font-size:12px}
+.card .v{font-size:24px;font-weight:700;margin-top:4px}
+section{background:#fff;border:1px solid var(--line);border-radius:12px;padding:22px 26px;margin-bottom:20px}
+table{width:100%;border-collapse:collapse;font-size:13px}
+th,td{text-align:left;padding:8px 10px;border-bottom:1px solid var(--line);vertical-align:top}
+th{color:var(--muted);font-weight:600;font-size:12px;background:#fbfbfc}
+tr:last-child td{border-bottom:none}
+.mono{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:12px}
+.grid{display:grid;grid-template-columns:repeat(3,1fr);gap:10px 24px;font-size:13px}
+.grid div b{display:block;color:var(--muted);font-weight:600;font-size:12px}
+pre{background:#0f172a;color:#e2e8f0;padding:12px 14px;border-radius:8px;overflow:auto;
+font-size:12px;line-height:1.5;margin:8px 0 0}
+.pill-pass{color:var(--pass);font-weight:700}
+.pill-fail{color:var(--fail);font-weight:700}
+.pill-warn{color:var(--warn);font-weight:700}
+details{margin-top:10px}
+summary{cursor:pointer;color:var(--brand);font-size:13px;outline:none}
+.case{border:1px solid var(--line);border-radius:10px;padding:14px 16px;margin-bottom:12px}
+.case.failed{border-color:#fecaca;background:#fffafa}
+.case h3{margin:0 0 4px;font-size:14px}
+.bar{height:6px;background:#eef2f7;border-radius:999px;overflow:hidden;margin-top:6px;min-width:80px}
+.bar span{display:block;height:100%;background:var(--brand)}
+footer{color:var(--muted);font-size:12px;text-align:center;padding:8px 0 24px}
+@media print{body{background:#fff;padding:0}section,header,.card{break-inside:avoid}}
+</style></head>
+<body><div class="wrap">
+<header>
+<h1>门禁回归 V1</h1>
+<div class="sub">DEMO-TASK-1 · 生成于 2026-12-13T06:01:38.505793+00:00</div>
+<div class="badges">
+<span class="badge ok">门禁 PASSED</span>
+<span class="badge neutral">任务 SUCCESS</span>
+<span class="badge ok">通过率 100.0%</span>
+</div>
+<div class="grid" style="margin-top:18px"><div><b>任务编码</b>DEMO-TASK-1</div><div><b>评测模式</b>REGRESSION</div><div><b>Agent 版本</b>-</div><div><b>Workflow Commit</b>-</div><div><b>Prompt 版本</b>-</div><div><b>模型版本</b>-</div><div><b>规则版本</b>-</div><div><b>评测器版本</b>E1</div><div><b>数据集</b>DEMO-DS@V1</div></div>
+</header>
+<div class="cards">
+<div class="card"><div class="k">用例总数</div><div class="v">1</div></div>
+<div class="card"><div class="k">通过</div><div class="v" style="color:var(--pass)">1</div></div>
+<div class="card"><div class="k">失败</div><div class="v" style="color:var(--fail)">0</div></div>
+<div class="card"><div class="k">Agent 执行失败</div><div class="v">0</div></div>
+</div>
+<section><h2>指标通过率</h2><table><thead><tr><th>指标</th><th>通过</th><th>失败</th><th>错误</th><th>通过率</th><th></th></tr></thead><tbody><tr><td>marketing_compliance</td><td>1</td><td>0</td><td>0</td><td>100.0%</td><td><div class='bar'><span style='width:100.0%'></span></div></td></tr><tr><td>persona_match</td><td>1</td><td>0</td><td>0</td><td>100.0%</td><td><div class='bar'><span style='width:100.0%'></span></div></td></tr><tr><td>product_accuracy</td><td>1</td><td>0</td><td>0</td><td>100.0%</td><td><div class='bar'><span style='width:100.0%'></span></div></td></tr></tbody></table></section>
+<section><h2>趋势对比</h2><p class='sub'>没有可比较的历史任务，本次作为基线</p></section>
+
+<section><h2>全部用例</h2><div class='case'><h3>DEMO-C1 · 家装贷款装修季触达</h3><p class='sub'>PRODUCT_ACCURACY · 用例版本 v1 · 执行 SUCCESS · 尝试 1 · 耗时 28796 ms · trace wf_1797141624050_f86e1b6c</p><div class='mono' style='white-space:pre-wrap;margin-top:8px'>🌿把对家的憧憬，化作触手可及的温暖。装修季限时温情相伴，家庭装修贷款守护您的每一次焕新。年化利率低至3.600000%，最高可贷500000.00，便捷资金让美好如期而至。✨愿每一处细节都承载幸福。⚖️理性借贷，量力而行。</div><details open><summary>评测明细与证据</summary><table><thead><tr><th>指标</th><th>结论</th><th>分数</th><th>评测器</th><th>证据</th></tr></thead><tbody><tr><td>marketing_compliance</td><td><span class="pill-pass">PASS</span></td><td>1.0000</td><td>marketing_compliance_rule_evaluator/RULE</td><td><details><summary>证据</summary><pre>{
+  &quot;reason&quot;: &quot;未命中违规表达&quot;,
+  &quot;evaluator&quot;: &quot;rule&quot;,
+  &quot;rule_code&quot;: &quot;RISK_001&quot;,
+  &quot;risk_level&quot;: null,
+  &quot;matched_content&quot;: []
+}</pre></details></td></tr><tr><td>persona_match</td><td><span class="pill-pass">PASS</span></td><td>0.9000</td><td>persona_match_rule_evaluator/RULE</td><td><details><summary>证据</summary><pre>{
+  &quot;reason&quot;: &quot;文案聚焦装修场景，强调‘装修季’‘家庭装修贷款’‘焕新’，契合城市白领装修急用资金需求；明确标出年化利率3.6%，与预期事实一致；语言简洁温暖，兼顾专业性与亲和力。&quot;,
+  &quot;rubric&quot;: &quot;文案是否贴合装修急用资金的城市白领&quot;,
+  &quot;evaluator&quot;: &quot;llm&quot;
+}</pre></details></td></tr><tr><td>product_accuracy</td><td><span class="pill-pass">PASS</span></td><td>1.0000</td><td>product_accuracy_rule_evaluator/RULE</td><td><details><summary>证据</summary><pre>{
+  &quot;reason&quot;: &quot;产品事实一致&quot;,
+  &quot;checked&quot;: [
+    &quot;interest_rate&quot;
+  ],
+  &quot;missing&quot;: {},
+  &quot;evaluator&quot;: &quot;rule&quot;,
+  &quot;numeric_normalized&quot;: [
+    &quot;interest_rate&quot;
+  ]
+}</pre></details></td></tr></tbody></table></details></div></section>
+<footer>Marketing Agent Evaluation · 该报告为静态文件，可直接归档或作为交付物发送</footer>
+</div></body></html>

@@ -1,0 +1,488 @@
+"""评测门禁命令行：一条命令跑完数据集并给出可直接进 CI 的结论。
+
+用法：
+
+    python -m app.cli run --dataset-code DS-001
+
+退出码：0 通过；2 门禁 BLOCKED；1 执行失败或参数/环境错误。
+"""
+
+import argparse
+import asyncio
+import json
+import sys
+import time
+from datetime import datetime, timedelta, timezone
+
+from sqlalchemy import select
+
+from app.agent.runner import get_agent_runner
+from app.core.config import settings
+from app.core.database import AsyncSessionLocal, engine
+from app.core.worker_pool import execution_worker_pool
+from app.models import (
+    EvalCase,
+    EvalCaseRun,
+    EvalCaseVersion,
+    EvalDataset,
+    EvalDatasetVersion,
+    EvalResult,
+    EvalTask,
+)
+from app.services import execution_service, issue_service, task_service
+
+EXIT_PASSED = 0
+EXIT_ERROR = 1
+EXIT_BLOCKED = 2
+EXIT_REGRESSED = 3
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="app.cli", description="评测门禁命令行")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    run = sub.add_parser("run", help="对已发布的数据集版本跑一次门禁回归")
+    run.add_argument("--dataset-code", required=True, help="数据集编码")
+    run.add_argument("--version", help="数据集版本号，默认取最新已发布版本")
+    run.add_argument("--task-code", help="任务编码，默认按时间生成")
+    run.add_argument("--task-name", help="任务名称")
+    run.add_argument("--evaluator-version", default="E1", help="评测器版本")
+    run.add_argument(
+        "--config-json",
+        help='任务配置快照，如 \'{"channel": "WeChat", "variant_index": 0}\'',
+    )
+    run.add_argument("--workers", type=int, default=0, help="进程内 Worker 数，默认取配置")
+    run.add_argument("--timeout", type=int, default=1800, help="整体超时（秒）")
+    run.add_argument("--no-promote-issues", action="store_true", help="不自动把 FAIL 转成问题")
+    run.add_argument("--json", action="store_true", help="只输出 JSON 结论")
+
+    trend = sub.add_parser("trend", help="对比两个任务的评测趋势")
+    trend.add_argument("--task-id", type=int, required=True, help="当前任务 id")
+    trend.add_argument("--baseline-task-id", type=int, help="基线任务 id，默认自动选择")
+    trend.add_argument("--fail-on-regression", action="store_true", help="出现新增失败时退出码 3")
+    trend.add_argument("--json", action="store_true", help="只输出 JSON 结论")
+
+    report = sub.add_parser("report", help="生成任务的 HTML 评测报告")
+    report.add_argument("--task-id", type=int, required=True, help="任务 id")
+    report.add_argument("--out", help="输出文件路径，默认 reports/task-<id>.html")
+    report.add_argument("--no-trend", action="store_true", help="不包含趋势对比")
+
+    online = sub.add_parser("online", help="抽样评测线上运行，输出线上质量基线")
+    online.add_argument("--limit", type=int, default=20, help="本次最多评测的线上运行数")
+    online.add_argument("--since", help="只处理该时间点之后的运行，ISO8601")
+    online.add_argument("--until", help="只统计该时间点之前的运行，ISO8601")
+    online.add_argument("--evaluator-version", default="ONLINE-E1", help="线上评测器版本")
+    online.add_argument("--no-llm", action="store_true", help="只跑规则指标，不调用 LLM Judge")
+    online.add_argument("--retry-errors", action="store_true", help="重跑上次 ERROR 的指标")
+    online.add_argument("--promote-issues", action="store_true", help="把失败结果沉淀成问题")
+    online.add_argument(
+        "--dimension",
+        help="按业务维度切片，如 product_code / channel / target_persona / scenario",
+    )
+    online.add_argument("--json", action="store_true", help="只输出 JSON 结论")
+
+    online_report = sub.add_parser("online-report", help="生成线上质量 HTML 报告")
+    online_report.add_argument("--since", help="统计起点，ISO8601，默认按 --days 回溯")
+    online_report.add_argument("--until", help="统计终点，ISO8601")
+    online_report.add_argument("--days", type=int, default=7, help="未指定 --since 时回溯的天数")
+    online_report.add_argument("--limit", type=int, default=50, help="报告中最多列出的运行数")
+    online_report.add_argument(
+        "--dimension",
+        help="报告中追加维度切片，如 product_code / channel / target_persona",
+    )
+    online_report.add_argument("--out", help="输出文件路径，默认 reports/online-report.html")
+    return parser
+
+
+def _parse_datetime(value: str | None, flag: str) -> datetime | None:
+    if not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise ValueError(f"{flag} 不是合法的 ISO8601 时间：{value}") from exc
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
+async def _latest_published_version(
+    dataset_code: str, version: str | None
+) -> tuple[EvalDatasetVersion | None, str | None]:
+    async with AsyncSessionLocal() as session:
+        dataset = await session.scalar(
+            select(EvalDataset).where(EvalDataset.dataset_code == dataset_code)
+        )
+        if dataset is None:
+            return None, f"dataset {dataset_code} not found"
+
+        stmt = select(EvalDatasetVersion).where(
+            EvalDatasetVersion.dataset_id == dataset.id,
+            EvalDatasetVersion.status == "PUBLISHED",
+        )
+        if version:
+            stmt = stmt.where(EvalDatasetVersion.version == version)
+        stmt = stmt.order_by(EvalDatasetVersion.version.desc()).limit(1)
+        found = await session.scalar(stmt)
+        if found is None:
+            return None, f"dataset {dataset_code} has no published version to run"
+        return found, None
+
+
+async def _failing_cases(task_id: int) -> list[dict]:
+    async with AsyncSessionLocal() as session:
+        rows = (
+            await session.execute(
+                select(EvalResult.metric_name, EvalResult.score, EvalCase.case_code)
+                .join(EvalCaseRun, EvalCaseRun.id == EvalResult.case_run_id)
+                .join(EvalCaseVersion, EvalCaseVersion.id == EvalCaseRun.case_version_id)
+                .join(EvalCase, EvalCase.id == EvalCaseVersion.case_id)
+                .where(EvalCaseRun.task_id == task_id, EvalResult.status == "FAIL")
+                .order_by(EvalResult.id)
+            )
+        ).all()
+    return [
+        {
+            "case_code": row.case_code,
+            "metric": row.metric_name,
+            "score": str(row.score) if row.score is not None else None,
+        }
+        for row in rows
+    ]
+
+
+async def run_gate(args) -> int:
+    version, error = await _latest_published_version(args.dataset_code, args.version)
+    if version is None:
+        print(f"[gate] {error}", file=sys.stderr)
+        return EXIT_ERROR
+
+    config = json.loads(args.config_json) if args.config_json else {}
+    if not config:
+        config = {"agent": {"version": "CLI"}, "channel": "WeChat"}
+
+    task_code = args.task_code or f"GATE-{datetime.now(timezone.utc):%Y%m%d%H%M%S}"
+    async with AsyncSessionLocal() as session:
+        task = await task_service.create_task(
+            session,
+            task_code=task_code,
+            task_name=args.task_name or f"门禁回归 {version.version}",
+            evaluation_mode="REGRESSION",
+            dataset_version_ids=[version.id],
+            config_snapshot=config,
+            evaluator_version=args.evaluator_version,
+        )
+        await task_service.start_task(session, task.id)
+        await session.commit()
+        task_id = task.id
+        dispatched, skipped = await execution_service.count_pending_runs(
+            session, task_id=task_id
+        )
+        await session.commit()
+
+    if dispatched == 0:
+        print(f"[gate] task {task_code} has no runnable case", file=sys.stderr)
+        return EXIT_ERROR
+
+    execution_worker_pool.register_runner(task_id, get_agent_runner())
+    await execution_worker_pool.start(args.workers or settings.QUEUE_INPROCESS_WORKERS or 2)
+
+    deadline = time.monotonic() + args.timeout
+    while True:
+        async with AsyncSessionLocal() as poll:
+            current = await poll.get(EvalTask, task_id)
+            status = current.status
+            gate_status = current.gate_status
+        if status != "RUNNING":
+            break
+        if time.monotonic() > deadline:
+            print(f"[gate] task {task_code} timed out after {args.timeout}s", file=sys.stderr)
+            return EXIT_ERROR
+        await asyncio.sleep(1)
+
+    created_issues: list[dict] = []
+    if not args.no_promote_issues:
+        async with AsyncSessionLocal() as session:
+            issues, already = await issue_service.promote_failed_results(session, task_id)
+            await session.commit()
+            created_issues = [
+                {"issue_code": issue.issue_code, "severity": issue.severity}
+                for issue in issues
+            ]
+    else:
+        already = 0
+
+    async with AsyncSessionLocal() as session:
+        final = await session.get(EvalTask, task_id)
+        summary = {
+            "task_code": task_code,
+            "task_id": task_id,
+            "dataset_code": args.dataset_code,
+            "dataset_version": version.version,
+            "status": final.status,
+            "gate_status": final.gate_status,
+            "total_cases": final.total_cases,
+            "success_cases": final.success_cases,
+            "failed_cases": final.failed_cases,
+            "passed_cases": final.passed_cases,
+            "dispatched_cases": dispatched,
+            "skipped_cases": skipped,
+            "issues_created": len(created_issues),
+            "issues_existing": already,
+            "issues": created_issues,
+        }
+
+    failing = await _failing_cases(task_id)
+    summary["failing_results"] = failing
+
+    if args.json:
+        print(json.dumps(summary, ensure_ascii=False))
+    else:
+        print(
+            f"[gate] {task_code} dataset={args.dataset_code}@{version.version} "
+            f"status={final.status} gate={final.gate_status or '-'} "
+            f"cases={final.total_cases} passed={final.passed_cases} "
+            f"failed={final.failed_cases}"
+        )
+        for item in failing:
+            print(f"  FAIL {item['case_code']} :: {item['metric']} ({item['score']})")
+        print(
+            f"[gate] issues created={len(created_issues)} existing={already}"
+        )
+
+    if final.status != "SUCCESS":
+        return EXIT_ERROR
+    if final.gate_status == "BLOCKED":
+        return EXIT_BLOCKED
+    return EXIT_PASSED
+
+
+async def run_trend(args) -> int:
+    from app.services import trend_service
+
+    async with AsyncSessionLocal() as session:
+        try:
+            report = await trend_service.compare_tasks(
+                session, args.task_id, args.baseline_task_id
+            )
+        except trend_service.TrendNotFoundError as exc:
+            print(f"[trend] {exc}", file=sys.stderr)
+            return EXIT_ERROR
+        except trend_service.TrendStateError as exc:
+            print(f"[trend] {exc}", file=sys.stderr)
+            return EXIT_ERROR
+
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False, default=str))
+    else:
+        current = report["current"]
+        baseline = report["baseline"]
+        print(
+            f"[trend] {current['task_code']} passed={current['passed_cases']}"
+            f"/{current['total_cases']} gate={current['gate_status'] or '-'}"
+        )
+        if baseline is None:
+            print(f"[trend] {report['message']}")
+        else:
+            print(
+                f"[trend] baseline={baseline['task_code']} "
+                f"passed={baseline['passed_cases']}/{baseline['total_cases']} "
+                f"gate={baseline['gate_status'] or '-'}"
+            )
+        for metric in report["metrics"]:
+            print(
+                f"  {metric['metric_name']}: "
+                f"{metric['baseline_pass_rate']} -> {metric['current_pass_rate']} "
+                f"(delta {metric['delta']})"
+            )
+        for item in report["new_failures"]:
+            print(f"  NEW-FAIL {item['case_code']} :: {', '.join(item['failures'])}")
+        for item in report["fixed"]:
+            print(f"  FIXED    {item['case_code']}")
+        for item in report["still_failing"]:
+            print(f"  STILL    {item['case_code']} :: {', '.join(item['failures'])}")
+        print(f"[trend] verdict={report['verdict']}")
+
+    if args.fail_on_regression and report["verdict"] == trend_service.VERDICT_REGRESSED:
+        return EXIT_REGRESSED
+    return EXIT_PASSED
+
+
+async def run_report(args) -> int:
+    from pathlib import Path
+
+    from app.reporting.html import render_report_html
+    from app.services import report_service
+
+    async with AsyncSessionLocal() as session:
+        try:
+            report = await report_service.build_task_report(
+                session, args.task_id, include_trend=not args.no_trend
+            )
+        except report_service.ReportNotFoundError as exc:
+            print(f"[report] {exc}", file=sys.stderr)
+            return EXIT_ERROR
+
+    out_path = Path(args.out or f"reports/task-{args.task_id}.html")
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(render_report_html(report), encoding="utf-8")
+    print(f"[report] {out_path.resolve()}")
+    return EXIT_PASSED
+
+
+async def run_online(args) -> int:
+    from app.services import online_eval_service
+
+    try:
+        since = _parse_datetime(args.since, "--since")
+        until = _parse_datetime(args.until, "--until")
+    except ValueError as exc:
+        print(f"[online] {exc}", file=sys.stderr)
+        return EXIT_ERROR
+
+    specs = online_eval_service.rule_only_specs() if args.no_llm else None
+    async with AsyncSessionLocal() as session:
+        runs = await online_eval_service.evaluate_pending_runs(
+            session,
+            limit=args.limit,
+            since=since,
+            specs=specs,
+            evaluator_version=args.evaluator_version,
+            retry_errors=args.retry_errors,
+        )
+        try:
+            summary = await online_eval_service.summarize_online(
+                session, since=since, until=until, dimension=args.dimension
+            )
+        except online_eval_service.OnlineEvalError as exc:
+            print(f"[online] {exc}", file=sys.stderr)
+            return EXIT_ERROR
+
+        created: list[dict] = []
+        already = 0
+        if args.promote_issues:
+            issues, already = await online_eval_service.promote_online_failures(
+                session, since=since, until=until
+            )
+            await session.commit()
+            created = [
+                {"issue_code": issue.issue_code, "severity": issue.severity}
+                for issue in issues
+            ]
+
+    evaluated = sum(1 for item in runs if item["status"] == "EVALUATED")
+    skipped_runs = len(runs) - evaluated
+
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "evaluated": evaluated,
+                    "skipped_runs": skipped_runs,
+                    "runs": runs,
+                    "summary": summary,
+                    "issues_created": len(created),
+                    "issues_existing": already,
+                    "issues": created,
+                },
+                ensure_ascii=False,
+                default=str,
+            )
+        )
+        return EXIT_PASSED
+
+    print(
+        f"[online] evaluated={evaluated} skipped={skipped_runs} "
+        f"results={summary['results_total']}"
+    )
+    for metric in summary["metrics"]:
+        rate = metric["pass_rate"]
+        print(
+            f"  {metric['metric_name']}: {metric['passed']}/{metric['total']} "
+            f"pass_rate={rate if rate is not None else '-'}"
+        )
+    for item in summary["dimensions"]:
+        print(
+            f"  [{summary['dimension']}] {item['value']}: "
+            f"{item['passed']}/{item['total']} "
+            f"pass_rate={item['pass_rate'] if item['pass_rate'] is not None else '-'}"
+        )
+    for item in runs:
+        if item["status"] != "EVALUATED":
+            print(f"  SKIP {item['run_code']} :: {item['reason']}")
+            continue
+        for result in item["results"]:
+            if result["status"] != "PASS":
+                print(
+                    f"  FAIL {item['run_code']} :: {result['metric_name']} "
+                    f"({result['score']})"
+                )
+    print(
+        f"[online] runs_evaluated={summary['runs_evaluated']} "
+        f"pass_rate={summary['pass_rate']}"
+    )
+    if args.promote_issues:
+        print(f"[online] issues created={len(created)} existing={already}")
+    return EXIT_PASSED
+
+
+async def run_online_report(args) -> int:
+    from pathlib import Path
+
+    from app.reporting.online_html import render_online_report_html
+    from app.services import online_eval_service, report_service
+
+    try:
+        since = _parse_datetime(args.since, "--since")
+        until = _parse_datetime(args.until, "--until")
+    except ValueError as exc:
+        print(f"[online-report] {exc}", file=sys.stderr)
+        return EXIT_ERROR
+    if since is None:
+        since = datetime.now(timezone.utc) - timedelta(days=args.days)
+
+    async with AsyncSessionLocal() as session:
+        try:
+            report = await report_service.build_online_report(
+                session,
+                since=since,
+                until=until,
+                run_limit=args.limit,
+                dimension=args.dimension,
+            )
+        except online_eval_service.OnlineEvalError as exc:
+            print(f"[online-report] {exc}", file=sys.stderr)
+            return EXIT_ERROR
+
+    out_path = Path(args.out or "reports/online-report.html")
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(render_online_report_html(report), encoding="utf-8")
+    print(f"[online-report] {out_path.resolve()}")
+    return EXIT_PASSED
+
+
+async def async_main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    try:
+        if args.command == "run":
+            return await run_gate(args)
+        if args.command == "trend":
+            return await run_trend(args)
+        if args.command == "report":
+            return await run_report(args)
+        if args.command == "online":
+            return await run_online(args)
+        if args.command == "online-report":
+            return await run_online_report(args)
+        return EXIT_ERROR
+    finally:
+        await execution_worker_pool.stop()
+        await engine.dispose()
+
+
+def main() -> None:
+    raise SystemExit(asyncio.run(async_main(sys.argv[1:])))
+
+
+if __name__ == "__main__":
+    main()
