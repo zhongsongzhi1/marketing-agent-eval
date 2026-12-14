@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>评测看板</title><style>
+:root{--ink:#111827;--muted:#6b7280;--line:#e5e7eb;--bg:#f9fafb;
+--pass:#15803d;--pass-bg:#ecfdf3;--fail:#b91c1c;--fail-bg:#fef2f2;
+--warn:#b45309;--warn-bg:#fffbeb;--brand:#1d4ed8;}
+*{box-sizing:border-box}
+body{margin:0;padding:32px;background:var(--bg);color:var(--ink);
+font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
+font-size:14px;line-height:1.6}
+.wrap{max-width:1080px;margin:0 auto}
+header{background:#fff;border:1px solid var(--line);border-radius:12px;padding:24px 28px;margin-bottom:20px}
+h1{font-size:22px;margin:0 0 6px}
+h2{font-size:16px;margin:0 0 14px}
+.sub{color:var(--muted);font-size:13px}
+.badges{margin-top:12px;display:flex;gap:8px;flex-wrap:wrap}
+.badge{display:inline-block;padding:2px 10px;border-radius:999px;font-size:12px;font-weight:600}
+.badge.ok{color:var(--pass);background:var(--pass-bg)}
+.badge.bad{color:var(--fail);background:var(--fail-bg)}
+.badge.mid{color:var(--warn);background:var(--warn-bg)}
+.badge.neutral{color:var(--muted);background:#f3f4f6}
+.cards{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-bottom:20px}
+.card{background:#fff;border:1px solid var(--line);border-radius:12px;padding:16px 18px}
+.card .k{color:var(--muted);font-size:12px}
+.card .v{font-size:24px;font-weight:700;margin-top:4px}
+section{background:#fff;border:1px solid var(--line);border-radius:12px;padding:22px 26px;margin-bottom:20px}
+table{width:100%;border-collapse:collapse;font-size:13px}
+th,td{text-align:left;padding:8px 10px;border-bottom:1px solid var(--line);vertical-align:top}
+th{color:var(--muted);font-weight:600;font-size:12px;background:#fbfbfc}
+tr:last-child td{border-bottom:none}
+.mono{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:12px}
+.grid{display:grid;grid-template-columns:repeat(3,1fr);gap:10px 24px;font-size:13px}
+.grid div b{display:block;color:var(--muted);font-weight:600;font-size:12px}
+pre{background:#0f172a;color:#e2e8f0;padding:12px 14px;border-radius:8px;overflow:auto;
+font-size:12px;line-height:1.5;margin:8px 0 0}
+.pill-pass{color:var(--pass);font-weight:700}
+.pill-fail{color:var(--fail);font-weight:700}
+.pill-warn{color:var(--warn);font-weight:700}
+details{margin-top:10px}
+summary{cursor:pointer;color:var(--brand);font-size:13px;outline:none}
+.case{border:1px solid var(--line);border-radius:10px;padding:14px 16px;margin-bottom:12px}
+.case.failed{border-color:#fecaca;background:#fffafa}
+.case h3{margin:0 0 4px;font-size:14px}
+.bar{height:6px;background:#eef2f7;border-radius:999px;overflow:hidden;margin-top:6px;min-width:80px}
+.bar span{display:block;height:100%;background:var(--brand)}
+footer{color:var(--muted);font-size:12px;text-align:center;padding:8px 0 24px}
+@media print{body{background:#fff;padding:0}section,header,.card{break-inside:avoid}}
+</style></head>
+<body><div class="wrap"><header><h1>评测看板</h1>
+<div class="sub">时间窗 7 天 · 生成于 2026-12-14T13:19:04.343440+00:00</div>
+<div class="badges"><span class="badge neutral">最近任务 1</span>
+<span class="badge neutral">线上通过率 33.3%</span>
+<span class="badge neutral">问题总数 1</span></div></header>
+<section><h2>最近任务</h2><table><thead><tr><th>任务</th><th>名称</th><th>状态</th><th>门禁</th><th>通过率</th><th>完成时间</th></tr></thead><tbody><tr><td>DEMO-TASK-1</td><td>门禁回归 V1</td><td>SUCCESS</td><td>PASSED</td><td>100.0%</td><td>2026-12-13T06:00:54.941511+00:00</td></tr></tbody></table></section><section><h2>任务通过率按天走势</h2><table><thead><tr><th>日期</th><th>通过</th><th>总数</th><th>通过率</th></tr></thead><tbody><tr><td>2026-12-13</td><td>1</td><td>1</td><td>100.0%</td></tr></tbody></table></section><section><h2>线上指标通过率</h2><table><thead><tr><th>指标</th><th>通过</th><th>失败</th><th>错误</th><th>通过率</th></tr></thead><tbody><tr><td>content_quality</td><td>0</td><td>1</td><td>0</td><td>0.0%</td></tr><tr><td>marketing_compliance</td><td>1</td><td>1</td><td>0</td><td>50.0%</td></tr></tbody></table><h3 style='font-size:14px;margin:16px 0 8px'>按 product_code 切片</h3><table><thead><tr><th>取值</th><th>通过</th><th>失败</th><th>结果数</th><th>通过率</th></tr></thead><tbody><tr><td>HOUSE_DECOR_001</td><td>1</td><td>1</td><td>2</td><td>50.0%</td></tr><tr><td>-</td><td>0</td><td>1</td><td>1</td><td>0.0%</td></tr></tbody></table></section><section><h2>问题分布</h2><div class='grid'><div><h3 style='font-size:14px'>按状态</h3><table><thead><tr><th>状态</th><th>数量</th></tr></thead><tbody><tr><td>ANALYZING</td><td>1</td></tr></tbody></table></div><div><h3 style='font-size:14px'>按严重度</h3><table><thead><tr><th>严重度</th><th>数量</th></tr></thead><tbody><tr><td>MEDIUM</td><td>1</td></tr></tbody></table></div></div></section>
+<footer>Marketing Agent Evaluation · 看板为服务端渲染的静态 HTML</footer>
+</div></body></html>
