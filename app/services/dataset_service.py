@@ -6,7 +6,12 @@ from datetime import datetime, timezone
 from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models import EvalDataset, EvalDatasetVersion, EvalDatasetVersionCase
+from app.models import (
+    EvalCaseVersion,
+    EvalDataset,
+    EvalDatasetVersion,
+    EvalDatasetVersionCase,
+)
 
 STATUS_DRAFT = "DRAFT"
 STATUS_PUBLISHED = "PUBLISHED"
@@ -26,6 +31,10 @@ class VersionNotDraftError(DatasetServiceError):
 
 
 class EmptyVersionError(DatasetServiceError):
+    pass
+
+
+class CaseVersionNotApprovedError(DatasetServiceError):
     pass
 
 
@@ -176,6 +185,18 @@ async def add_case(
     if version is None:
         raise DatasetNotFoundError(f"dataset version {dataset_version_id} not found")
     _ensure_draft(version)
+
+    approval_status = await session.scalar(
+        select(EvalCaseVersion.approval_status).where(
+            EvalCaseVersion.id == case_version_id
+        )
+    )
+    if approval_status is None:
+        raise DatasetServiceError(f"case version {case_version_id} not found")
+    if approval_status != "APPROVED":
+        raise CaseVersionNotApprovedError(
+            f"case version {case_version_id} is {approval_status}, only APPROVED is allowed"
+        )
 
     if sequence is None:
         max_sequence = await session.scalar(

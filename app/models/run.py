@@ -7,6 +7,7 @@ from sqlalchemy import (
     DateTime,
     ForeignKey,
     Index,
+    Integer,
     Numeric,
     String,
     Text,
@@ -91,6 +92,12 @@ class AgentRun(Base):
 
     error_message: Mapped[str | None] = mapped_column(Text)
 
+    ledger_hash: Mapped[str | None] = mapped_column(String(64))
+    prompt_hash: Mapped[str | None] = mapped_column(String(64))
+    prompt_content: Mapped[str | None] = mapped_column(Text)
+    rag_context: Mapped[dict | None] = mapped_column(JSONB)
+    tool_responses: Mapped[dict | None] = mapped_column(JSONB)
+
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
@@ -163,6 +170,38 @@ class EvalResult(Base):
 
     duration_ms: Mapped[int | None] = mapped_column(BigInteger)
 
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
+class AgentEvent(Base):
+    """Agent 运行事件账本：运行内的输入、输出、节点、工具调用与检索证据。"""
+
+    __tablename__ = "agent_event"
+    __table_args__ = (
+        UniqueConstraint("agent_run_id", "sequence", name="uq_agent_event_run_sequence"),
+        Index("ix_agent_event_run_type", "agent_run_id", "event_type"),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    agent_run_id: Mapped[int] = mapped_column(
+        BigInteger,
+        ForeignKey(
+            "agent_run.id",
+            ondelete="CASCADE",
+            name="fk_agent_event_agent_run_id",
+        ),
+        nullable=False,
+        index=True,
+    )
+    sequence: Mapped[int] = mapped_column(Integer, nullable=False)
+    event_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    node_name: Mapped[str | None] = mapped_column(String(128))
+    tool_name: Mapped[str | None] = mapped_column(String(128))
+    payload: Mapped[dict] = mapped_column(JSONB, nullable=False)
+    payload_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    occurred_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )

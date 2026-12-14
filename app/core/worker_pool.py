@@ -20,11 +20,13 @@ from app.core.config import settings
 from app.core.database import AsyncSessionLocal
 from app.models import EvalCaseRun, EvalResult
 from app.services.execution_service import InvalidRunStateError, execute_case_run
+from app.services.result_scope import NON_REPLAY_RESULT_SQL, exclude_replay_results
 from app.services.task_service import TaskServiceError, complete_task
 
 logger = logging.getLogger(__name__)
 
 ACTIVE_STATUSES = ("PENDING", "RUNNING")
+
 
 CLAIM_SQL = text(
     """
@@ -227,7 +229,10 @@ class ExecutionWorkerPool:
                 existing = await session.scalar(
                     select(func.count())
                     .select_from(EvalResult)
-                    .where(EvalResult.case_run_id == row.case_run_id)
+                    .where(
+                        EvalResult.case_run_id == row.case_run_id,
+                        exclude_replay_results(),
+                    )
                 )
                 if existing:
                     # 上次已写完评测结果但没落终态：直接收敛，避免重复评测
@@ -255,13 +260,18 @@ class ExecutionWorkerPool:
     ) -> None:
         await session.execute(
             text(
-                """
+                f"""
                 UPDATE eval_case_run
                 SET run_status = 'SUCCESS',
                     completed_at = COALESCE(completed_at, now()),
                     locked_by = NULL,
                     lease_expires_at = NULL
                 WHERE id = :case_run_id
+                  AND EXISTS (
+                      SELECT 1 FROM eval_result r
+                      WHERE r.case_run_id = :case_run_id
+                        AND {NON_REPLAY_RESULT_SQL}
+                  )
                 """
             ),
             {"case_run_id": case_run_id},

@@ -15,6 +15,7 @@ from app.models import (
     EvalIssueEvidence,
     EvalResult,
 )
+from app.services.result_scope import exclude_replay_results
 
 STATUS_PENDING = "PENDING"
 STATUS_ANALYZING = "ANALYZING"
@@ -187,6 +188,7 @@ async def promote_failed_results(
                 EvalCaseRun.task_id == task_id,
                 EvalResult.status == "FAIL",
                 EvalIssue.id.is_(None),
+                exclude_replay_results(),
             )
             .order_by(EvalResult.id)
         )
@@ -197,7 +199,11 @@ async def promote_failed_results(
         .select_from(EvalIssue)
         .join(EvalResult, EvalResult.id == EvalIssue.source_eval_result_id)
         .join(EvalCaseRun, EvalCaseRun.id == EvalResult.case_run_id)
-        .where(EvalCaseRun.task_id == task_id, EvalResult.status == "FAIL")
+        .where(
+            EvalCaseRun.task_id == task_id,
+            EvalResult.status == "FAIL",
+            exclude_replay_results(),
+        )
     )
 
     issues: list[EvalIssue] = []

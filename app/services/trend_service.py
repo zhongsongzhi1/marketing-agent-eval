@@ -13,6 +13,7 @@ from app.models import (
     EvalTask,
     EvalTaskDataset,
 )
+from app.services.result_scope import exclude_replay_results
 
 VERDICT_REGRESSED = "REGRESSED"
 VERDICT_IMPROVED = "IMPROVED"
@@ -93,7 +94,10 @@ async def _collect(session: AsyncSession, task_id: int) -> dict:
                     EvalResult.case_run_id,
                     EvalResult.metric_name,
                     EvalResult.status,
-                ).where(EvalResult.case_run_id.in_([run.id for run in runs]))
+                ).where(
+                    EvalResult.case_run_id.in_([run.id for run in runs]),
+                    exclude_replay_results(),
+                )
             )
         ).all()
 

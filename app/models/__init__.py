@@ -13,12 +13,13 @@ from app.models.issue import (
     EvalIssueEvidence,
 )
 from app.models.product import EvalProductSnapshot
-from app.models.run import AgentRun, EvalResult
+from app.models.run import AgentEvent, AgentRun, EvalResult
 from app.models.task import EvalCaseRun, EvalTask, EvalTaskDataset
 
 __all__ = [
     "AgentChangeRecord",
     "AgentChangeTask",
+    "AgentEvent",
     "AgentRun",
     "EvalCase",
     "EvalCaseRun",

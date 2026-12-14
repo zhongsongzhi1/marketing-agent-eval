@@ -30,6 +30,7 @@ from app.models import (
     EvalTask,
 )
 from app.services import execution_service, issue_service, task_service
+from app.services.result_scope import exclude_replay_results
 
 EXIT_PASSED = 0
 EXIT_ERROR = 1
@@ -55,6 +56,8 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--timeout", type=int, default=1800, help="整体超时（秒）")
     run.add_argument("--no-promote-issues", action="store_true", help="不自动把 FAIL 转成问题")
     run.add_argument("--json", action="store_true", help="只输出 JSON 结论")
+    run.add_argument("--min-pass-rate", type=float, help="门禁最低通过率，如 0.95（[0,1]）")
+    run.add_argument("--max-failed-cases", type=int, help="门禁允许的失败用例数（>=0），缺省 0")
 
     trend = sub.add_parser("trend", help="对比两个任务的评测趋势")
     trend.add_argument("--task-id", type=int, required=True, help="当前任务 id")
@@ -72,6 +75,7 @@ def build_parser() -> argparse.ArgumentParser:
     online.add_argument("--since", help="只处理该时间点之后的运行，ISO8601")
     online.add_argument("--until", help="只统计该时间点之前的运行，ISO8601")
     online.add_argument("--evaluator-version", default="ONLINE-E1", help="线上评测器版本")
+    online.add_argument("--strategy", choices=["recent", "stratified"], default="recent", help="抽样策略")
     online.add_argument("--no-llm", action="store_true", help="只跑规则指标，不调用 LLM Judge")
     online.add_argument("--retry-errors", action="store_true", help="重跑上次 ERROR 的指标")
     online.add_argument("--promote-issues", action="store_true", help="把失败结果沉淀成问题")
@@ -91,6 +95,37 @@ def build_parser() -> argparse.ArgumentParser:
         help="报告中追加维度切片，如 product_code / channel / target_persona",
     )
     online_report.add_argument("--out", help="输出文件路径，默认 reports/online-report.html")
+
+    replay = sub.add_parser("replay", help="按源运行重跑 Agent 并复评")
+    replay.add_argument("--run-id", type=int, required=True, help="源 agent_run id")
+    replay.add_argument("--json", action="store_true", help="只输出 JSON 结论")
+
+    reproduce = sub.add_parser("reproduce", help="只重跑评测器核对历史结果")
+    reproduce.add_argument("--run-id", type=int, required=True, help="agent_run id")
+    reproduce.add_argument("--evaluator-version", help="只比对指定评测器版本的结果")
+    reproduce.add_argument("--json", action="store_true", help="只输出 JSON 结论")
+
+    diagnose = sub.add_parser("diagnose", help="自动分析问题根因")
+    diagnose.add_argument("--issue-id", type=int, required=True)
+    diagnose.add_argument("--no-llm", action="store_true", help="只跑规则归因")
+    diagnose.add_argument("--json", action="store_true")
+
+    case_from_issue = sub.add_parser("case-from-issue", help="从问题生成回归用例")
+    case_from_issue.add_argument("--issue-id", type=int, required=True)
+    case_from_issue.add_argument("--case-code")
+    case_from_issue.add_argument("--json", action="store_true")
+
+    import_cases = sub.add_parser("import-cases", help="从 JSON 文件批量导入用例")
+    import_cases.add_argument("--file", required=True, help='JSON 数组或 {"cases": [...]}')
+    import_cases.add_argument("--json", action="store_true", help="只输出 JSON 结论")
+
+    approve = sub.add_parser("approve-case", help="审核单个用例版本")
+    approve.add_argument("--case-version-id", type=int, required=True)
+    approve.add_argument("--status", required=True, choices=["APPROVED", "REJECTED"])
+
+    dashboard = sub.add_parser("dashboard", help="生成评测看板 HTML")
+    dashboard.add_argument("--days", type=int, default=7, help="统计时间窗天数")
+    dashboard.add_argument("--out", help="输出文件路径，默认 reports/dashboard.html")
     return parser
 
 
@@ -137,7 +172,11 @@ async def _failing_cases(task_id: int) -> list[dict]:
                 .join(EvalCaseRun, EvalCaseRun.id == EvalResult.case_run_id)
                 .join(EvalCaseVersion, EvalCaseVersion.id == EvalCaseRun.case_version_id)
                 .join(EvalCase, EvalCase.id == EvalCaseVersion.case_id)
-                .where(EvalCaseRun.task_id == task_id, EvalResult.status == "FAIL")
+                .where(
+                    EvalCaseRun.task_id == task_id,
+                    EvalResult.status == "FAIL",
+                    exclude_replay_results(),
+                )
                 .order_by(EvalResult.id)
             )
         ).all()
@@ -152,6 +191,13 @@ async def _failing_cases(task_id: int) -> list[dict]:
 
 
 async def run_gate(args) -> int:
+    if args.min_pass_rate is not None and not 0 <= args.min_pass_rate <= 1:
+        print("[gate] --min-pass-rate must be within [0,1]", file=sys.stderr)
+        return EXIT_ERROR
+    if args.max_failed_cases is not None and args.max_failed_cases < 0:
+        print("[gate] --max-failed-cases must be >= 0", file=sys.stderr)
+        return EXIT_ERROR
+
     version, error = await _latest_published_version(args.dataset_code, args.version)
     if version is None:
         print(f"[gate] {error}", file=sys.stderr)
@@ -160,6 +206,13 @@ async def run_gate(args) -> int:
     config = json.loads(args.config_json) if args.config_json else {}
     if not config:
         config = {"agent": {"version": "CLI"}, "channel": "WeChat"}
+
+    if args.min_pass_rate is not None or args.max_failed_cases is not None:
+        gate = config.setdefault("gate", {})
+        if args.min_pass_rate is not None:
+            gate["min_pass_rate"] = args.min_pass_rate
+        if args.max_failed_cases is not None:
+            gate["max_failed_cases"] = args.max_failed_cases
 
     task_code = args.task_code or f"GATE-{datetime.now(timezone.utc):%Y%m%d%H%M%S}"
     async with AsyncSessionLocal() as session:
@@ -342,14 +395,19 @@ async def run_online(args) -> int:
 
     specs = online_eval_service.rule_only_specs() if args.no_llm else None
     async with AsyncSessionLocal() as session:
-        runs = await online_eval_service.evaluate_pending_runs(
-            session,
-            limit=args.limit,
-            since=since,
-            specs=specs,
-            evaluator_version=args.evaluator_version,
-            retry_errors=args.retry_errors,
-        )
+        try:
+            runs = await online_eval_service.evaluate_pending_runs(
+                session,
+                limit=args.limit,
+                since=since,
+                specs=specs,
+                evaluator_version=args.evaluator_version,
+                retry_errors=args.retry_errors,
+                strategy=args.strategy,
+            )
+        except online_eval_service.OnlineEvalError as exc:
+            print(f"[online] {exc}", file=sys.stderr)
+            return EXIT_ERROR
         try:
             summary = await online_eval_service.summarize_online(
                 session, since=since, until=until, dimension=args.dimension
@@ -461,6 +519,173 @@ async def run_online_report(args) -> int:
     return EXIT_PASSED
 
 
+async def run_replay(args) -> int:
+    from app.services import replay_service
+
+    async with AsyncSessionLocal() as session:
+        try:
+            agent_run, results = await replay_service.replay_agent_run(session, args.run_id, get_agent_runner())
+        except replay_service.ReplayError as exc:
+            print(f"[replay] {exc}", file=sys.stderr)
+            return EXIT_ERROR
+        await session.commit()
+        payload = {
+            "source_run_id": args.run_id,
+            "agent_run_id": agent_run.id,
+            "run_code": agent_run.run_code,
+            "status": agent_run.status,
+            "ledger_hash": agent_run.ledger_hash,
+            "results": [
+                {"metric_name": item.metric_name, "status": item.status, "score": str(item.score) if item.score is not None else None}
+                for item in results
+            ],
+        }
+    if args.json:
+        print(json.dumps(payload, ensure_ascii=False))
+    else:
+        print(f"[replay] run={payload['run_code']} status={payload['status']} ledger={payload['ledger_hash']}")
+        for item in payload["results"]:
+            print(f"  {item['metric_name']}: {item['status']} ({item['score']})")
+    return EXIT_PASSED if payload["status"] == "SUCCESS" else EXIT_ERROR
+
+
+async def run_reproduce(args) -> int:
+    from app.services import replay_service
+
+    async with AsyncSessionLocal() as session:
+        try:
+            report = await replay_service.reproduce_results(session, args.run_id, evaluator_version=args.evaluator_version)
+        except replay_service.ReplayError as exc:
+            print(f"[reproduce] {exc}", file=sys.stderr)
+            return EXIT_ERROR
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False))
+    else:
+        print(f"[reproduce] run={report['agent_run_id']} consistent={report['consistent']}")
+        for item in report["items"]:
+            print(f"  {item['metric_name']}: stored={item['stored_status']} reproduced={item['reproduced_status']} same={item['same']}")
+    return EXIT_PASSED if report["consistent"] else EXIT_ERROR
+
+
+async def run_diagnose(args) -> int:
+    from app.services import diagnosis_service
+
+    async with AsyncSessionLocal() as session:
+        try:
+            report = await diagnosis_service.diagnose_issue(
+                session, args.issue_id, use_llm=not args.no_llm
+            )
+            await session.commit()
+        except (issue_service.IssueServiceError, diagnosis_service.DiagnosisError) as exc:
+            print(f"[diagnose] {exc}", file=sys.stderr)
+            return EXIT_ERROR
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False, default=str))
+    else:
+        print(
+            f"[diagnose] issue={report['issue_id']} method={report['analysis_method']} "
+            f"confirmed={report['confirmed_cause'] or '-'}"
+        )
+        for item in report["candidates"]:
+            print(f"  {item['cause']}: {item['confidence']} ({item['source']})")
+    return EXIT_PASSED
+
+
+async def run_case_from_issue(args) -> int:
+    from sqlalchemy.exc import IntegrityError
+
+    from app.services import case_service, diagnosis_service
+
+    async with AsyncSessionLocal() as session:
+        try:
+            case, version = await diagnosis_service.create_regression_case_from_issue(
+                session, args.issue_id, case_code=args.case_code
+            )
+            tags = [item.tag for item in await case_service.list_tags(session, case.id)]
+            await session.commit()
+        except (issue_service.IssueServiceError, diagnosis_service.DiagnosisError) as exc:
+            print(f"[case-from-issue] {exc}", file=sys.stderr)
+            return EXIT_ERROR
+        except IntegrityError:
+            print("[case-from-issue] case_code already exists", file=sys.stderr)
+            return EXIT_ERROR
+        payload = {
+            "issue_id": args.issue_id,
+            "case_id": case.id,
+            "case_code": case.case_code,
+            "case_name": case.case_name,
+            "case_version_id": version.id,
+            "version": version.version,
+            "tags": tags,
+        }
+    if args.json:
+        print(json.dumps(payload, ensure_ascii=False))
+    else:
+        print(
+            f"[case-from-issue] case={payload['case_code']} "
+            f"version={payload['version']} tags={','.join(tags)}"
+        )
+    return EXIT_PASSED
+
+
+async def run_import_cases(args) -> int:
+    from pathlib import Path
+
+    from app.services import case_import_service
+
+    try:
+        raw = json.loads(Path(args.file).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        print(f"[import-cases] cannot read {args.file}: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+    payloads = raw.get("cases") if isinstance(raw, dict) else raw
+    if not isinstance(payloads, list):
+        print('[import-cases] JSON must be a list or {"cases": [...]}', file=sys.stderr)
+        return EXIT_ERROR
+    async with AsyncSessionLocal() as session:
+        result = await case_import_service.import_cases(session, payloads, created_by="cli")
+        await session.commit()
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False))
+    else:
+        print(f"[import-cases] created={len(result['created'])} skipped={len(result['skipped'])} "
+              f"failed={len(result['failed'])}")
+        for item in result["failed"]:
+            print(f"  FAILED {item['case_code']} :: {item['error']}")
+    if result["failed"] and not result["created"]:
+        return EXIT_ERROR
+    return EXIT_PASSED
+
+
+async def run_dashboard(args) -> int:
+    from pathlib import Path
+    from app.reporting.dashboard_html import render_dashboard_html
+    from app.services import dashboard_service
+
+    async with AsyncSessionLocal() as session:
+        report = await dashboard_service.build_dashboard(session, days=args.days)
+    out_path = Path(args.out or "reports/dashboard.html")
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(render_dashboard_html(report), encoding="utf-8")
+    print(f"[dashboard] {out_path.resolve()}")
+    return EXIT_PASSED
+
+
+async def run_approve_case(args) -> int:
+    from app.services import case_service
+
+    async with AsyncSessionLocal() as session:
+        try:
+            version = await case_service.set_approval_status(session, args.case_version_id, args.status)
+            await session.commit()
+        except (case_service.CaseNotFoundError, case_service.ApprovalTransitionError) as exc:
+            await session.rollback()
+            print(f"[approve-case] {exc}", file=sys.stderr)
+            return EXIT_ERROR
+    print(f"[approve-case] case_version={version.id} status={version.approval_status}")
+    return EXIT_PASSED
+
+
 async def async_main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
@@ -474,6 +699,20 @@ async def async_main(argv: list[str] | None = None) -> int:
             return await run_online(args)
         if args.command == "online-report":
             return await run_online_report(args)
+        if args.command == "replay":
+            return await run_replay(args)
+        if args.command == "reproduce":
+            return await run_reproduce(args)
+        if args.command == "diagnose":
+            return await run_diagnose(args)
+        if args.command == "case-from-issue":
+            return await run_case_from_issue(args)
+        if args.command == "import-cases":
+            return await run_import_cases(args)
+        if args.command == "approve-case":
+            return await run_approve_case(args)
+        if args.command == "dashboard":
+            return await run_dashboard(args)
         return EXIT_ERROR
     finally:
         await execution_worker_pool.stop()

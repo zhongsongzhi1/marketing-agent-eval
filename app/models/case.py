@@ -98,7 +98,7 @@ class EvalCaseVersion(Base):
 
     # PENDING / APPROVED / REJECTED
     approval_status: Mapped[str] = mapped_column(
-        String(32), nullable=False, server_default="PENDING"
+        String(32), nullable=False, server_default="APPROVED"
     )
 
     created_by: Mapped[str | None] = mapped_column(String(64))

@@ -45,7 +45,7 @@ async def test_case_lifecycle(client):
     assert resp.status_code == 201
     first = resp.json()
     assert first["version"] == 1
-    assert first["approval_status"] == "PENDING"
+    assert first["approval_status"] == "APPROVED"
     assert first["source"] == "MANUAL"
 
     resp = await client.post(

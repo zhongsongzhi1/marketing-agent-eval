@@ -14,6 +14,13 @@ class CaseNotFoundError(CaseServiceError):
     pass
 
 
+class ApprovalTransitionError(CaseServiceError):
+    """只有待审核的用例版本可以流转审核状态。"""
+
+
+APPROVAL_TARGET_STATUSES = frozenset({"APPROVED", "REJECTED"})
+
+
 async def create_case(
     session: AsyncSession,
     *,
@@ -39,6 +46,7 @@ async def list_cases(
     *,
     category: str | None = None,
     status: str | None = None,
+    approval_status: str | None = None,
     limit: int = 20,
     offset: int = 0,
 ) -> list[EvalCase]:
@@ -47,6 +55,15 @@ async def list_cases(
         statement = statement.where(EvalCase.category == category)
     if status is not None:
         statement = statement.where(EvalCase.status == status)
+    if approval_status is not None:
+        statement = statement.where(
+            select(EvalCaseVersion.id)
+            .where(
+                EvalCaseVersion.case_id == EvalCase.id,
+                EvalCaseVersion.approval_status == approval_status,
+            )
+            .exists()
+        )
     result = await session.execute(
         statement.order_by(EvalCase.id).limit(limit).offset(offset)
     )
@@ -116,6 +133,7 @@ async def create_version(
     evaluation_specs: dict | None = None,
     product_snapshot_id: int | None = None,
     source: str = "MANUAL",
+    approval_status: str = "APPROVED",
     created_by: str | None = None,
 ) -> EvalCaseVersion:
     await get_case(session, case_id)
@@ -139,6 +157,7 @@ async def create_version(
         evaluation_specs=evaluation_specs,
         product_snapshot_id=product_snapshot_id,
         source=source,
+        approval_status=approval_status,
         created_by=created_by,
     )
     session.add(case_version)
@@ -169,3 +188,29 @@ async def list_versions(
         .offset(offset)
     )
     return list(result.scalars().all())
+
+
+async def set_approval_status(
+    session: AsyncSession, case_version_id: int, approval_status: str
+) -> EvalCaseVersion:
+    if approval_status not in APPROVAL_TARGET_STATUSES:
+        raise ApprovalTransitionError(
+            f"unsupported approval status {approval_status!r}, "
+            f"only {sorted(APPROVAL_TARGET_STATUSES)} allowed"
+        )
+    # 行锁串行化并发审核，避免两个审核请求都通过 PENDING 检查
+    version = await session.scalar(
+        select(EvalCaseVersion)
+        .where(EvalCaseVersion.id == case_version_id)
+        .with_for_update()
+    )
+    if version is None:
+        raise CaseNotFoundError(f"case version {case_version_id} not found")
+    if version.approval_status != "PENDING":
+        raise ApprovalTransitionError(
+            f"case version {case_version_id} is {version.approval_status}, "
+            "only PENDING can be reviewed"
+        )
+    version.approval_status = approval_status
+    await session.flush()
+    return version

@@ -12,7 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.evaluation.evaluators import evaluate_specs
 from app.models import AgentRun, EvalIssue, EvalProductSnapshot, EvalResult
-from app.services import issue_service
+from app.services import issue_service, transcript_service
 from app.services.execution_service import COPY_TEXT_KEYS
 
 RUN_MODE_PRODUCTION = "PRODUCTION"
@@ -36,6 +36,11 @@ DEFAULT_ONLINE_SPECS: dict[str, dict] = {
     "sms_length": {"enabled": True, "evaluator": "rule"},
     "content_quality": {"enabled": True, "evaluator": "llm"},
 }
+
+# 抽样策略：recent 按 id 顺序取前 limit 条；stratified 按维度分组后组间轮转
+SAMPLE_STRATEGIES = ("recent", "stratified")
+# 分层抽样最多扫描的待评测运行数，避免一次拉全表
+SAMPLE_SCAN_LIMIT = 1000
 
 
 class OnlineEvalError(ValueError):
@@ -110,6 +115,7 @@ async def ingest_agent_run(
     model_version: str | None = None,
     rule_version: str | None = None,
     error_message: str | None = None,
+    events: list[dict] | None = None,
 ) -> tuple[AgentRun, bool]:
     """线上系统回传一次运行记录，run_code 重复时不重复入库。"""
 
@@ -153,6 +159,30 @@ async def ingest_agent_run(
     )
     session.add(agent_run)
     await session.flush()
+    if events:
+        for item in events:
+            await transcript_service.append_event(
+                session,
+                agent_run.id,
+                item.get("event_type", "NODE"),
+                item.get("payload") or {},
+                node_name=item.get("node_name"),
+                tool_name=item.get("tool_name"),
+            )
+    else:
+        if input_data is not None:
+            await transcript_service.append_event(
+                session, agent_run.id, "INPUT", {"input_data": input_data}
+            )
+        if output_data is not None:
+            await transcript_service.append_event(
+                session, agent_run.id, "OUTPUT", {"output_data": output_data}
+            )
+        if error_message:
+            await transcript_service.append_event(
+                session, agent_run.id, "ERROR", {"error": error_message}
+            )
+    await transcript_service.finalize_ledger(session, agent_run.id)
     return agent_run, True
 
 
@@ -238,25 +268,85 @@ async def evaluate_agent_run(
     return results
 
 
-async def list_pending_runs(
-    session: AsyncSession, *, limit: int = 20, since: datetime | None = None
-) -> list[AgentRun]:
-    """线上运行中尚未产生任何评测结果的部分，按时间顺序抽样。"""
-
+def _pending_conditions(since: datetime | None) -> list:
     evaluated = (
         select(EvalResult.agent_run_id)
         .where(EvalResult.agent_run_id.is_not(None))
         .scalar_subquery()
     )
-    statement = select(AgentRun).where(
+    conditions = [
         AgentRun.run_mode == RUN_MODE_PRODUCTION,
         AgentRun.status == "SUCCESS",
         AgentRun.id.not_in(evaluated),
-    )
+    ]
     if since is not None:
-        statement = statement.where(AgentRun.created_at >= since)
-    result = await session.execute(statement.order_by(AgentRun.id).limit(limit))
+        conditions.append(AgentRun.created_at >= since)
+    return conditions
+
+
+async def list_pending_runs(
+    session: AsyncSession, *, limit: int = 20, since: datetime | None = None
+) -> list[AgentRun]:
+    """线上运行中尚未产生任何评测结果的部分，按时间顺序抽样。"""
+
+    result = await session.execute(
+        select(AgentRun).where(*_pending_conditions(since)).order_by(AgentRun.id).limit(limit)
+    )
     return list(result.scalars().all())
+
+
+async def sample_pending_runs(
+    session: AsyncSession,
+    *,
+    limit: int = 20,
+    since: datetime | None = None,
+    strategy: str = "recent",
+    dimensions: tuple[str, ...] = ("product_code", "channel"),
+    per_group: int = 5,
+) -> list[AgentRun]:
+    """recent 按 id 顺序取前 limit 条；stratified 按维度分组后组间轮转，让每个产品/渠道都有样本。"""
+
+    if limit < 1 or per_group < 1:
+        raise OnlineEvalError(
+            f"limit and per_group must be >= 1, got limit={limit} per_group={per_group}"
+        )
+    if strategy not in SAMPLE_STRATEGIES:
+        raise OnlineEvalError(
+            f"unsupported strategy {strategy}, expected one of {SAMPLE_STRATEGIES}"
+        )
+    if strategy == "recent":
+        return await list_pending_runs(session, limit=limit, since=since)
+    resolved = tuple(dict.fromkeys(dimensions))
+    if not resolved:
+        raise OnlineEvalError("dimensions must not be empty when strategy=stratified")
+    expressions = [
+        _dimension_expression(item).label(f"dim_{index}")
+        for index, item in enumerate(resolved)
+    ]
+    rows = (
+        await session.execute(
+            select(AgentRun, *expressions)
+            .where(*_pending_conditions(since))
+            .order_by(AgentRun.id)
+            .limit(SAMPLE_SCAN_LIMIT)
+        )
+    ).all()
+    buckets: dict[tuple, list[AgentRun]] = {}
+    for row in rows:
+        key = tuple("-" if value in (None, "") else str(value) for value in row[1:])
+        bucket = buckets.setdefault(key, [])
+        if len(bucket) < per_group:
+            bucket.append(row[0])
+    selected: list[AgentRun] = []
+    while len(selected) < limit:
+        progressed = False
+        for key in buckets:
+            if buckets[key] and len(selected) < limit:
+                selected.append(buckets[key].pop(0))
+                progressed = True
+        if not progressed:
+            break
+    return selected
 
 
 async def evaluate_pending_runs(
@@ -267,10 +357,14 @@ async def evaluate_pending_runs(
     specs: dict[str, dict] | None = None,
     evaluator_version: str = DEFAULT_EVALUATOR_VERSION,
     retry_errors: bool = False,
+    strategy: str = "recent",
+    per_group: int = 5,
 ) -> list[dict]:
     """抽样评测线上运行，逐条提交，长任务中断后可继续。"""
 
-    runs = await list_pending_runs(session, limit=limit, since=since)
+    runs = await sample_pending_runs(
+        session, limit=limit, since=since, strategy=strategy, per_group=per_group
+    )
     summaries: list[dict] = []
     for agent_run in runs:
         try:

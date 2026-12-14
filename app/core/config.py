@@ -49,12 +49,20 @@ class Settings(BaseSettings):
     ONLINE_EVAL_INTERVAL_SECONDS: float = 300.0
     ONLINE_EVAL_BATCH_LIMIT: int = 20
     ONLINE_EVAL_INCLUDE_LLM: bool = True
+    ONLINE_EVAL_SAMPLE_STRATEGY: str = "recent"
+    ONLINE_EVAL_PER_GROUP: int = 5
 
     # 线上质量告警：时间窗内通过率低于阈值时推送 Webhook（飞书自定义机器人格式）
     ALERT_WEBHOOK_URL: str | None = None
     ALERT_FAIL_RATE_THRESHOLD: float = 0.2
     ALERT_MIN_RESULTS: int = 10
     ALERT_WINDOW_MINUTES: int = 60
+
+    # 线上实时质量闸门：同步规则检查（禁用词 + 渠道长度），不调用 LLM
+    GUARD_ENABLED: bool = True
+    GUARD_BLOCK_RISK_LEVEL: str = "HIGH"
+    GUARD_REVIEW_CHANNEL_MAX_CHARS: int = 70
+    GUARD_FORBIDDEN_WORDS: str | None = None  # 逗号分隔，空则用 DEFAULT_FORBIDDEN_WORDS
 
     model_config = SettingsConfigDict(
         env_file=".env",

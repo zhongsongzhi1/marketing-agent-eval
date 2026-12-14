@@ -1,5 +1,6 @@
 """单条用例执行：调用 AgentRunner -> 写 agent_run -> 跑规则评测器 -> 写 eval_result。"""
 
+import logging
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -17,8 +18,12 @@ from app.models import (
     EvalResult,
     EvalTask,
 )
+from app.services import transcript_service
+from app.services.result_scope import exclude_replay_results
 
 COPY_TEXT_KEYS = ("draft", "copy", "text", "sms", "content")
+
+logger = logging.getLogger(__name__)
 
 
 class ExecutionError(ValueError):
@@ -69,7 +74,9 @@ async def execute_case_run(
         )
 
     existing_results = await session.scalar(
-        select(func.count()).select_from(EvalResult).where(EvalResult.case_run_id == case_run_id)
+        select(func.count())
+        .select_from(EvalResult)
+        .where(EvalResult.case_run_id == case_run_id, exclude_replay_results())
     )
     if existing_results:
         raise InvalidRunStateError(f"case run {case_run_id} already has evaluation results")
@@ -106,6 +113,21 @@ async def execute_case_run(
     await session.flush()
 
     try:
+        async with session.begin_nested():
+            await transcript_service.append_event(
+                session,
+                agent_run.id,
+                "INPUT",
+                {
+                    "input_data": case_run.input_data or {},
+                    "product_data": product_data,
+                    "config": task.config_snapshot or {},
+                },
+            )
+    except Exception:  # noqa: BLE001  账本写入失败不能阻断评测执行（SAVEPOINT 已回滚，外层事务可用）
+        logger.warning("append INPUT event failed for agent run %s", agent_run.id, exc_info=True)
+
+    try:
         run_result = await runner.run(
             input_data=case_run.input_data or {},
             product_data=product_data,
@@ -124,6 +146,17 @@ async def execute_case_run(
         case_run.completed_at = completed_at
         case_run.duration_ms = _duration_ms(started_at, completed_at)
         await session.flush()
+
+        try:
+            async with session.begin_nested():
+                await transcript_service.append_event(
+                    session, agent_run.id, "ERROR", {"error": str(exc)}
+                )
+                await transcript_service.finalize_ledger(session, agent_run.id)
+        except Exception:  # noqa: BLE001  账本故障不覆盖原始异常与 FAILED 状态
+            logger.warning(
+                "append ERROR event failed for agent run %s", agent_run.id, exc_info=True
+            )
         return case_run, agent_run, []
 
     completed_at = datetime.now(timezone.utc)
@@ -133,6 +166,22 @@ async def execute_case_run(
     agent_run.token_usage = run_result.token_usage
     agent_run.completed_at = completed_at
     agent_run.duration_ms = _duration_ms(started_at, completed_at)
+
+    try:
+        async with session.begin_nested():
+            await transcript_service.append_event(
+                session,
+                agent_run.id,
+                "OUTPUT",
+                {
+                    "output_data": run_result.output_data,
+                    "trace_id": run_result.trace_id,
+                    "token_usage": run_result.token_usage,
+                },
+            )
+            await transcript_service.finalize_ledger(session, agent_run.id)
+    except Exception:  # noqa: BLE001  账本故障不改变评测成功结果
+        logger.warning("append OUTPUT event failed for agent run %s", agent_run.id, exc_info=True)
 
     context = {
         "copy_text": _extract_copy_text(run_result.output_data),
@@ -174,7 +223,9 @@ async def list_case_run_results(
     if case_run is None or case_run.task_id != task_id:
         raise ExecutionNotFoundError(f"case run {case_run_id} not found in task {task_id}")
     result = await session.execute(
-        select(EvalResult).where(EvalResult.case_run_id == case_run_id).order_by(EvalResult.id)
+        select(EvalResult)
+        .where(EvalResult.case_run_id == case_run_id, exclude_replay_results())
+        .order_by(EvalResult.id)
     )
     return list(result.scalars().all())
 

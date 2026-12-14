@@ -16,7 +16,7 @@ from app.models import (
     EvalResult,
     EvalTask,
 )
-from app.services import online_eval_service, trend_service
+from app.services import online_eval_service, result_scope, trend_service
 
 
 class ReportNotFoundError(ValueError):
@@ -111,14 +111,20 @@ async def build_task_report(
         results = (
             await session.execute(
                 select(EvalResult)
-                .where(EvalResult.case_run_id.in_(run_ids))
+                .where(
+                    EvalResult.case_run_id.in_(run_ids),
+                    result_scope.exclude_replay_results(),
+                )
                 .order_by(EvalResult.metric_name)
             )
         ).scalars().all()
         for agent_run in (
             await session.execute(
                 select(AgentRun)
-                .where(AgentRun.case_run_id.in_(run_ids))
+                .where(
+                    AgentRun.case_run_id.in_(run_ids),
+                    AgentRun.run_mode != result_scope.RUN_MODE_REPLAY,
+                )
                 .order_by(AgentRun.id)
             )
         ).scalars().all():
@@ -265,10 +271,12 @@ async def _daily_trend(
 ) -> list[dict]:
     """按天聚合线上评测通过率，用于观察质量走势。"""
 
+    # 按 UTC 天截断，避免会话时区（如 Asia/Shanghai）造成日期错位
+    utc_created_at = AgentRun.created_at.op("AT TIME ZONE")("UTC")
     rows = (
         await session.execute(
             select(
-                func.date_trunc("day", AgentRun.created_at).label("day"),
+                func.date_trunc("day", utc_created_at).label("day"),
                 EvalResult.status,
                 func.count(),
             )

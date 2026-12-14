@@ -1,4 +1,5 @@
 from datetime import datetime
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -69,3 +70,28 @@ class CaseVersionRead(BaseModel):
     approval_status: str
     created_by: str | None
     created_at: datetime
+
+
+class CaseImportRequest(BaseModel):
+    cases: list[dict] = Field(min_length=1, max_length=200)
+
+
+class CaseImportResult(BaseModel):
+    created: list[dict]
+    skipped: list[dict]
+    failed: list[dict]
+
+
+class CaseVersionApprovalUpdate(BaseModel):
+    approval_status: Literal["APPROVED", "REJECTED"]
+
+
+class CandidateCaseCreate(BaseModel):
+    case_code: str | None = Field(default=None, min_length=1, max_length=64)
+    case_name: str | None = Field(default=None, min_length=1, max_length=128)
+    category: str = Field(default="CONTENT_QUALITY", min_length=1, max_length=64)
+
+
+class CandidateCaseRead(BaseModel):
+    case: CaseRead
+    case_version: CaseVersionRead

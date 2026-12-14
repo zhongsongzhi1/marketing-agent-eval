@@ -5,15 +5,22 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.database import get_db
 from app.schemas.case import (
     CaseCreate,
+    CaseImportRequest,
+    CaseImportResult,
     CaseRead,
     CaseTagCreate,
     CaseTagRead,
     CaseUpdate,
+    CaseVersionApprovalUpdate,
     CaseVersionCreate,
     CaseVersionRead,
 )
-from app.services import case_service
-from app.services.case_service import CaseNotFoundError, CaseServiceError
+from app.services import case_import_service, case_service
+from app.services.case_service import (
+    ApprovalTransitionError,
+    CaseNotFoundError,
+    CaseServiceError,
+)
 
 
 router = APIRouter(prefix="/cases", tags=["Cases"])
@@ -22,6 +29,8 @@ router = APIRouter(prefix="/cases", tags=["Cases"])
 def _to_http_error(exc: Exception) -> HTTPException:
     if isinstance(exc, CaseNotFoundError):
         return HTTPException(status_code=404, detail=str(exc))
+    if isinstance(exc, ApprovalTransitionError):
+        return HTTPException(status_code=409, detail=str(exc))
     if isinstance(exc, CaseServiceError):
         return HTTPException(status_code=400, detail=str(exc))
     return HTTPException(status_code=400, detail=str(exc))
@@ -47,13 +56,26 @@ async def create_case(payload: CaseCreate, db: AsyncSession = Depends(get_db)):
 async def list_cases(
     category: str | None = None,
     status: str | None = None,
+    approval_status: str | None = None,
     limit: int = Query(default=20, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
     db: AsyncSession = Depends(get_db),
 ):
     return await case_service.list_cases(
-        db, category=category, status=status, limit=limit, offset=offset
+        db,
+        category=category,
+        status=status,
+        approval_status=approval_status,
+        limit=limit,
+        offset=offset,
     )
+
+
+@router.post("/import", response_model=CaseImportResult)
+async def import_cases(payload: CaseImportRequest, db: AsyncSession = Depends(get_db)):
+    result = await case_import_service.import_cases(db, payload.cases, created_by="api")
+    await db.commit()
+    return result
 
 
 @router.get("/{case_id}", response_model=CaseRead)
@@ -168,3 +190,23 @@ async def get_version(
         return await case_service.get_version(db, case_id, case_version_id)
     except CaseNotFoundError as exc:
         raise _to_http_error(exc)
+
+
+version_router = APIRouter(prefix="/case-versions", tags=["Cases"])
+
+
+@version_router.patch("/{case_version_id}/approval", response_model=CaseVersionRead)
+async def approve_case_version(
+    case_version_id: int,
+    payload: CaseVersionApprovalUpdate,
+    db: AsyncSession = Depends(get_db),
+):
+    try:
+        version = await case_service.set_approval_status(
+            db, case_version_id, payload.approval_status
+        )
+        await db.commit()
+    except CaseServiceError as exc:
+        await db.rollback()
+        raise _to_http_error(exc)
+    return version
