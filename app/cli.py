@@ -76,6 +76,7 @@ def build_parser() -> argparse.ArgumentParser:
     online.add_argument("--until", help="只统计该时间点之前的运行，ISO8601")
     online.add_argument("--evaluator-version", default="ONLINE-E1", help="线上评测器版本")
     online.add_argument("--strategy", choices=["recent", "stratified"], default="recent", help="抽样策略")
+    online.add_argument("--per-group", type=int, default=5, help="分层抽样时每个维度组合的最大条数")
     online.add_argument("--no-llm", action="store_true", help="只跑规则指标，不调用 LLM Judge")
     online.add_argument("--retry-errors", action="store_true", help="重跑上次 ERROR 的指标")
     online.add_argument("--promote-issues", action="store_true", help="把失败结果沉淀成问题")
@@ -122,6 +123,7 @@ def build_parser() -> argparse.ArgumentParser:
     approve = sub.add_parser("approve-case", help="审核单个用例版本")
     approve.add_argument("--case-version-id", type=int, required=True)
     approve.add_argument("--status", required=True, choices=["APPROVED", "REJECTED"])
+    approve.add_argument("--approved-by", help="审核人，写入审核留痕")
 
     dashboard = sub.add_parser("dashboard", help="生成评测看板 HTML")
     dashboard.add_argument("--days", type=int, default=7, help="统计时间窗天数")
@@ -404,6 +406,7 @@ async def run_online(args) -> int:
                 evaluator_version=args.evaluator_version,
                 retry_errors=args.retry_errors,
                 strategy=args.strategy,
+                per_group=args.per_group,
             )
         except online_eval_service.OnlineEvalError as exc:
             print(f"[online] {exc}", file=sys.stderr)
@@ -642,6 +645,9 @@ async def run_import_cases(args) -> int:
     if not isinstance(payloads, list):
         print('[import-cases] JSON must be a list or {"cases": [...]}', file=sys.stderr)
         return EXIT_ERROR
+    if len(payloads) > 200:
+        print(f"[import-cases] too many cases: {len(payloads)}, max 200 per batch", file=sys.stderr)
+        return EXIT_ERROR
     async with AsyncSessionLocal() as session:
         result = await case_import_service.import_cases(session, payloads, created_by="cli")
         await session.commit()
@@ -676,7 +682,10 @@ async def run_approve_case(args) -> int:
 
     async with AsyncSessionLocal() as session:
         try:
-            version = await case_service.set_approval_status(session, args.case_version_id, args.status)
+            version = await case_service.set_approval_status(
+                session, args.case_version_id, args.status,
+                approved_by=args.approved_by,
+            )
             await session.commit()
         except (case_service.CaseNotFoundError, case_service.ApprovalTransitionError) as exc:
             await session.rollback()

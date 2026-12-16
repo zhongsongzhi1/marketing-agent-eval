@@ -203,7 +203,8 @@ async def approve_case_version(
 ):
     try:
         version = await case_service.set_approval_status(
-            db, case_version_id, payload.approval_status
+            db, case_version_id, payload.approval_status,
+            approved_by=payload.approved_by,
         )
         await db.commit()
     except CaseServiceError as exc:

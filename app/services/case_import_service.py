@@ -1,7 +1,5 @@
 """用例批量导入与线上运行沉淀：逐条独立处理，单条失败不影响整批。"""
 
-import uuid
-
 from sqlalchemy import select
 from sqlalchemy.exc import DataError, IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -169,7 +167,8 @@ async def create_candidate_case_from_run(
     if not run.input_data:
         raise CaseImportError(f"agent run {agent_run_id} has no input_data")
 
-    code = case_code or f"CAND-{run.id}-{uuid.uuid4().hex[:6]}"
+    # 同一运行只沉淀一个候选用例，确定性编码保证并发/重复调用不会产生副本
+    code = case_code or f"CAND-{run.id}"
     if (
         await session.scalar(select(EvalCase.id).where(EvalCase.case_code == code))
         is not None
