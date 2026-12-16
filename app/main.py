@@ -17,6 +17,7 @@ from app.api.reports import router as report_router
 from app.api.run_cases import router as run_case_router
 from app.api.tasks import router as task_router
 from app.api.trends import router as trend_router
+from app.api.ui import router as ui_router
 from app.core.config import settings
 from app.core.database import engine
 from app.core.logging import RequestLoggingMiddleware, setup_logging
@@ -72,6 +73,7 @@ app.include_router(report_router)
 app.include_router(dashboard_router)
 app.include_router(online_router)
 app.include_router(replay_router)
+app.include_router(ui_router)
 
 
 @app.get("/")
