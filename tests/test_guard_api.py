@@ -37,11 +37,11 @@ async def _cleanup() -> None:
         await session.execute(
             text(
                 "delete from eval_result where agent_run_id in "
-                "(select id from agent_run where run_code like 'ONLINE-GUARD-%')"
+                "(select id from agent_run where run_code like 'ONLINE-GUARD-TEST-%')"
             )
         )
         await session.execute(
-            text("delete from agent_run where run_code like 'ONLINE-GUARD-%'")
+            text("delete from agent_run where run_code like 'ONLINE-GUARD-TEST-%'")
         )
         await session.commit()
 
@@ -79,7 +79,12 @@ async def test_guard_decision_blank_text_config_and_500(client, monkeypatch):
     assert response.status_code == 500
 
 
-async def test_guard_persist_idempotent_and_generated_run_code(client):
+async def test_guard_persist_idempotent_and_generated_run_code(client, monkeypatch):
+    monkeypatch.setattr(
+        guard_service,
+        "generate_run_code",
+        lambda: f"ONLINE-GUARD-TEST-{uuid.uuid4().hex[:8]}",
+    )
     generated = (
         await client.post(
             "/online/guard",
@@ -94,7 +99,7 @@ async def test_guard_persist_idempotent_and_generated_run_code(client):
     payload = {
         "text": BLOCKED_TEXT,
         "channel": "WeChat",
-        "run_code": f"ONLINE-GUARD-{uuid.uuid4().hex[:8]}",
+        "run_code": f"ONLINE-GUARD-TEST-{uuid.uuid4().hex[:8]}",
         "persist": True,
     }
     first = await client.post("/online/guard", json=payload)

@@ -101,6 +101,11 @@ class EvalCaseVersion(Base):
         String(32), nullable=False, server_default="APPROVED"
     )
 
+    # 审核操作留痕；历史数据与自动通过的版本保持为空
+    approved_by: Mapped[str | None] = mapped_column(String(64))
+
+    approved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
     created_by: Mapped[str | None] = mapped_column(String(64))
 
     created_at: Mapped[datetime] = mapped_column(

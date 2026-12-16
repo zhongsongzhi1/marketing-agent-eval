@@ -51,17 +51,17 @@ async def _cleanup() -> None:
         await session.execute(
             text(
                 "delete from eval_issue where source_run_id in ("
-                " select id from agent_run where run_code like 'ONLINE-%')"
+                " select id from agent_run where run_code like 'ONLINE-TEST-%')"
             )
         )
         await session.execute(
             text(
                 "delete from eval_result where agent_run_id in ("
-                " select id from agent_run where run_code like 'ONLINE-%')"
+                " select id from agent_run where run_code like 'ONLINE-TEST-%')"
             )
         )
         await session.execute(
-            text("delete from agent_run where run_code like 'ONLINE-%'")
+            text("delete from agent_run where run_code like 'ONLINE-TEST-%'")
         )
         await session.commit()
 
@@ -71,7 +71,7 @@ def _since_window(minutes: int = 10) -> str:
 
 
 async def _ingest(client, *, draft: str, channel: str = "WeChat") -> int:
-    run_code = f"ONLINE-CASE-{uuid.uuid4().hex[:8]}"
+    run_code = f"ONLINE-TEST-CASE-{uuid.uuid4().hex[:8]}"
     resp = await client.post(
         "/online/runs",
         json={
@@ -87,7 +87,7 @@ async def _ingest(client, *, draft: str, channel: str = "WeChat") -> int:
 
 
 async def test_ingest_is_idempotent(client):
-    run_code = f"ONLINE-INGEST-{uuid.uuid4().hex[:6]}"
+    run_code = f"ONLINE-TEST-INGEST-{uuid.uuid4().hex[:6]}"
     payload = {
         "run_code": run_code,
         "input_data": {"channel": "WeChat"},
@@ -139,7 +139,7 @@ async def test_evaluate_rejects_non_production_run(client):
                 "insert into agent_run (run_code, run_mode, status)"
                 " values (:code, 'EVALUATION', 'SUCCESS') returning id"
             ),
-            {"code": f"ONLINE-EVALONLY-{uuid.uuid4().hex[:6]}"},
+            {"code": f"ONLINE-TEST-EVALONLY-{uuid.uuid4().hex[:6]}"},
         )
         agent_run_id = row.scalar_one()
         await session.commit()
@@ -199,7 +199,7 @@ async def test_summary_supports_dimension_slicing(client, monkeypatch):
         ("DIM_PRODUCT_OK", "装修贷款年化 3.6%"),
         ("DIM_PRODUCT_BAD", "百分百下款，装修贷款"),
     ):
-        run_code = f"ONLINE-DIM-{uuid.uuid4().hex[:8]}"
+        run_code = f"ONLINE-TEST-DIM-{uuid.uuid4().hex[:8]}"
         created = await client.post(
             "/online/runs",
             json={
@@ -238,7 +238,9 @@ async def test_promote_online_failures_creates_issue_once(client, monkeypatch):
 
     await client.post(f"/online/runs/{agent_run_id}/evaluate", params={"include_llm": False})
 
-    first = await client.post("/online/promote-issues")
+    first = await client.post(
+        "/online/promote-issues", params={"since": _since_window()}
+    )
     assert first.status_code == 200
 
     async with AsyncSessionLocal() as session:
@@ -254,7 +256,9 @@ async def test_promote_online_failures_creates_issue_once(client, monkeypatch):
     issue_code, source_type = row
     assert source_type == "ONLINE_RUN"
 
-    second = await client.post("/online/promote-issues")
+    second = await client.post(
+        "/online/promote-issues", params={"since": _since_window()}
+    )
     assert second.status_code == 200
     assert issue_code not in second.json()["created"]
     assert second.json()["skipped"] >= 1
@@ -271,6 +275,8 @@ async def test_cli_online_evaluates_pending_runs(client, monkeypatch, capsys):
             "5",
             "--no-llm",
             "--promote-issues",
+            "--since",
+            _since_window(),
             "--dimension",
             "product_code",
             "--json",
@@ -291,7 +297,7 @@ async def test_stratified_sampling_covers_every_product(client, monkeypatch, cap
     _passing_judge(monkeypatch)
     codes = []
     for index, product in enumerate(["P-A", "P-A", "P-A", "P-B", "P-B", "P-C"]):
-        run_code = f"ONLINE-SAMPLE-{uuid.uuid4().hex[:8]}-{index}"
+        run_code = f"ONLINE-TEST-SAMPLE-{uuid.uuid4().hex[:8]}-{index}"
         resp = await client.post(
             "/online/runs",
             json={

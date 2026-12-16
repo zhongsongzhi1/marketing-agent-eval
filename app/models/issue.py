@@ -12,6 +12,7 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
     func,
+    text,
 )
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
@@ -193,6 +194,13 @@ class EvalIssueCase(Base):
     __table_args__ = (
         UniqueConstraint(
             "issue_id", "case_id", "relation_type", name="uq_eval_issue_case_issue_case_type"
+        ),
+        # 一个问题最多沉淀一条回归用例关联，避免并发重复生成
+        Index(
+            "uq_eval_issue_case_regression_issue",
+            "issue_id",
+            unique=True,
+            postgresql_where=text("relation_type = 'REGRESSION_CASE'"),
         ),
     )
 

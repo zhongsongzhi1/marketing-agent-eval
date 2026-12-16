@@ -27,11 +27,11 @@ async def _cleanup() -> None:
         await session.execute(
             text(
                 "delete from eval_result where agent_run_id in "
-                "(select id from agent_run where run_code like 'ONLINE-GUARD-%')"
+                "(select id from agent_run where run_code like 'ONLINE-GUARD-TEST-%')"
             )
         )
         await session.execute(
-            text("delete from agent_run where run_code like 'ONLINE-GUARD-%'")
+            text("delete from agent_run where run_code like 'ONLINE-GUARD-TEST-%'")
         )
         await session.commit()
 
@@ -89,7 +89,7 @@ def test_block_review_and_custom_words(monkeypatch):
 
 
 async def test_check_and_record_persists_once():
-    run_code = f"ONLINE-GUARD-{uuid.uuid4().hex[:8]}"
+    run_code = f"ONLINE-GUARD-TEST-{uuid.uuid4().hex[:8]}"
     try:
         async with AsyncSessionLocal() as session:
             decision, agent_run, results = await guard_service.check_and_record(
@@ -148,7 +148,7 @@ async def test_never_raises_and_skips_db_without_run_code(monkeypatch):
         raise RuntimeError("evaluator down")
 
     monkeypatch.setattr(guard_service.online_eval_service, "evaluate_agent_run", _boom)
-    run_code = f"ONLINE-GUARD-{uuid.uuid4().hex[:8]}"
+    run_code = f"ONLINE-GUARD-TEST-{uuid.uuid4().hex[:8]}"
     try:
         async with AsyncSessionLocal() as session:
             decision, agent_run, results = await guard_service.check_and_record(
@@ -169,7 +169,7 @@ async def test_ingest_failure_raises_guard_persist_error(monkeypatch):
         raise RuntimeError("ingest down")
 
     monkeypatch.setattr(guard_service.online_eval_service, "ingest_agent_run", _boom)
-    run_code = f"ONLINE-GUARD-{uuid.uuid4().hex[:8]}"
+    run_code = f"ONLINE-GUARD-TEST-{uuid.uuid4().hex[:8]}"
     try:
         async with AsyncSessionLocal() as session:
             raised = False

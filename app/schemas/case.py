@@ -68,6 +68,8 @@ class CaseVersionRead(BaseModel):
     product_snapshot_id: int | None
     source: str
     approval_status: str
+    approved_by: str | None
+    approved_at: datetime | None
     created_by: str | None
     created_at: datetime
 
@@ -84,6 +86,7 @@ class CaseImportResult(BaseModel):
 
 class CaseVersionApprovalUpdate(BaseModel):
     approval_status: Literal["APPROVED", "REJECTED"]
+    approved_by: str | None = Field(default=None, max_length=64)
 
 
 class CandidateCaseCreate(BaseModel):

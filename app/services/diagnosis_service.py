@@ -3,6 +3,7 @@
 import json
 
 from sqlalchemy import or_, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
@@ -444,15 +445,10 @@ async def _build_specs(
     }
 
 
-async def create_regression_case_from_issue(
-    session: AsyncSession,
-    issue_id: int,
-    *,
-    case_code: str | None = None,
-    tags: list[str] | None = None,
-) -> tuple[EvalCase, EvalCaseVersion]:
-    issue = await issue_service.get_issue(session, issue_id)
-    existing = await session.scalar(
+async def _existing_regression_case(
+    session: AsyncSession, issue_id: int
+) -> tuple[EvalCase, EvalCaseVersion] | None:
+    link = await session.scalar(
         select(EvalIssueCase)
         .where(
             EvalIssueCase.issue_id == issue_id,
@@ -461,22 +457,36 @@ async def create_regression_case_from_issue(
         .order_by(EvalIssueCase.id)
         .limit(1)
     )
+    if link is None:
+        return None
+    case = await case_service.get_case(session, link.case_id)
+    version = None
+    if link.case_version_id:
+        candidate = await session.get(EvalCaseVersion, link.case_version_id)
+        if candidate is not None and candidate.case_id == case.id:
+            version = candidate
+    version = version or await session.scalar(
+        select(EvalCaseVersion)
+        .where(EvalCaseVersion.case_id == case.id)
+        .order_by(EvalCaseVersion.version.desc())
+        .limit(1)
+    )
+    if version is None:
+        raise IssueNotDiagnosableError(f"regression case {case.id} has no version")
+    return case, version
+
+
+async def create_regression_case_from_issue(
+    session: AsyncSession,
+    issue_id: int,
+    *,
+    case_code: str | None = None,
+    tags: list[str] | None = None,
+) -> tuple[EvalCase, EvalCaseVersion]:
+    issue = await issue_service.get_issue(session, issue_id)
+    existing = await _existing_regression_case(session, issue_id)
     if existing is not None:
-        case = await case_service.get_case(session, existing.case_id)
-        version = None
-        if existing.case_version_id:
-            candidate = await session.get(EvalCaseVersion, existing.case_version_id)
-            if candidate is not None and candidate.case_id == case.id:
-                version = candidate
-        version = version or await session.scalar(
-            select(EvalCaseVersion)
-            .where(EvalCaseVersion.case_id == case.id)
-            .order_by(EvalCaseVersion.version.desc())
-            .limit(1)
-        )
-        if version is None:
-            raise IssueNotDiagnosableError(f"regression case {case.id} has no version")
-        return case, version
+        return existing
     results = await _related_results(session, issue)
     run = await _source_run(session, issue, results)
     if run is None:
@@ -487,35 +497,45 @@ async def create_regression_case_from_issue(
     snapshot = await _load_snapshot(session, run)
     expected_facts = await _build_expected_facts(session, run, failed, snapshot)
     specs = await _build_specs(session, run, failed, expected_facts)
-    case = await case_service.create_case(
-        session,
-        case_code=case_code or f"REGCASE-{issue.issue_code}",
-        case_name=f"回归：{issue.title}"[:128],
-        category=CATEGORY_BY_BUSINESS_TYPE.get(
-            issue.business_issue_type, "CONTENT_QUALITY"
-        ),
-    )
-    version = await case_service.create_version(
-        session,
-        case.id,
-        version=1,
-        input_data=dict(run.input_data or {}),
-        expected_facts=expected_facts or None,
-        evaluation_specs=specs,
-        product_snapshot_id=run.product_snapshot_id,
-        source="GENERATED",
-        approval_status="APPROVED",
-        created_by="diagnosis_service",
-    )
-    for tag in dict.fromkeys(["regression", issue.issue_code, *(tags or [])]):
-        if tag:
-            await case_service.add_tag(session, case.id, tag)
-    await issue_service.link_case(
-        session,
-        issue_id,
-        case_id=case.id,
-        relation_type="REGRESSION_CASE",
-        case_version_id=version.id,
-    )
-    await session.flush()
+    try:
+        async with session.begin_nested():
+            case = await case_service.create_case(
+                session,
+                case_code=case_code or f"REGCASE-{issue.issue_code}",
+                case_name=f"回归：{issue.title}"[:128],
+                category=CATEGORY_BY_BUSINESS_TYPE.get(
+                    issue.business_issue_type, "CONTENT_QUALITY"
+                ),
+            )
+            version = await case_service.create_version(
+                session,
+                case.id,
+                version=1,
+                input_data=dict(run.input_data or {}),
+                expected_facts=expected_facts or None,
+                evaluation_specs=specs,
+                product_snapshot_id=run.product_snapshot_id,
+                source="GENERATED",
+                approval_status="APPROVED",
+                created_by="diagnosis_service",
+            )
+            for tag in dict.fromkeys(["regression", issue.issue_code, *(tags or [])]):
+                if tag:
+                    await case_service.add_tag(session, case.id, tag)
+            await issue_service.link_case(
+                session,
+                issue_id,
+                case_id=case.id,
+                relation_type="REGRESSION_CASE",
+                case_version_id=version.id,
+            )
+            await session.flush()
+    except IntegrityError:
+        # 并发下另一个请求已抢先创建，复用其结果而不是报错
+        existing = await _existing_regression_case(session, issue_id)
+        if existing is None:
+            raise DiagnosisError(
+                f"failed to create regression case for issue {issue_id}"
+            )
+        return existing
     return case, version

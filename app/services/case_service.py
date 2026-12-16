@@ -1,5 +1,7 @@
 """测试用例与用例版本的服务层规则：用例版本只追加，不覆盖历史内容。"""
 
+from datetime import datetime, timezone
+
 from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -191,7 +193,11 @@ async def list_versions(
 
 
 async def set_approval_status(
-    session: AsyncSession, case_version_id: int, approval_status: str
+    session: AsyncSession,
+    case_version_id: int,
+    approval_status: str,
+    *,
+    approved_by: str | None = None,
 ) -> EvalCaseVersion:
     if approval_status not in APPROVAL_TARGET_STATUSES:
         raise ApprovalTransitionError(
@@ -212,5 +218,7 @@ async def set_approval_status(
             "only PENDING can be reviewed"
         )
     version.approval_status = approval_status
+    version.approved_by = approved_by
+    version.approved_at = datetime.now(timezone.utc)
     await session.flush()
     return version
