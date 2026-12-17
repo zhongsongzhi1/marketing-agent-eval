@@ -1,5 +1,5 @@
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from httpx import ASGITransport, AsyncClient
 import pytest
 from sqlalchemy import text
@@ -31,6 +31,7 @@ async def _seed() -> dict[str, str]:
         run = AgentRun(run_code=f"DASH-RUN-{suffix}", run_mode="PRODUCTION", status="SUCCESS", input_data={"channel": "SMS"})
         session.add_all([task, change, run]); await session.flush()
         session.add(EvalIssue(issue_code=f"DASH-ISSUE-{suffix}", title="看板问题", business_issue_type="MARKETING_COMPLIANCE", severity="HIGH", status="PENDING", source_type="MANUAL", source_run_id=run.id))
+        session.add(EvalIssue(issue_code=f"DASH-ISSUE-OLD-{suffix}", title="窗口外问题", business_issue_type="MARKETING_COMPLIANCE", severity="LOW", status="PENDING", source_type="MANUAL", source_run_id=run.id, created_at=datetime.now(timezone.utc) - timedelta(days=30)))
         await session.commit()
         return {"task_code": task.task_code, "change_code": change.change_code}
 
@@ -42,6 +43,15 @@ async def test_dashboard_service_html_api_and_cli(client, tmp_path):
     mine = next(item for item in report["recent_tasks"] if item["task_code"] == seeded["task_code"])
     assert mine["pass_rate"] == 0.5 and mine["gate_status"] == "BLOCKED" and mine["completed_at"]
     assert report["online"]["dimension"] == "product_code" and report["issues"]["total"] >= 1
+    async with AsyncSessionLocal() as session:
+        recent_issue_count = await session.scalar(text(
+            "select count(*) from eval_issue where created_at >= now() - interval '7 days'"
+        ))
+        old_count = await session.scalar(text(
+            "select count(*) from eval_issue where issue_code like 'DASH-ISSUE-OLD-%'"
+        ))
+    assert report["issues"]["total"] == int(recent_issue_count)
+    assert old_count == 1 and report["issues"]["total"] < int(recent_issue_count) + int(old_count)
     assert any(item["change_code"] == seeded["change_code"] for item in report["changes"])
     page = await client.get("/dashboard", params={"days": 7})
     assert page.status_code == 200 and page.headers["content-type"].startswith("text/html")

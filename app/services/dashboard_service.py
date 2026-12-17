@@ -19,14 +19,14 @@ def _iso(value: datetime | None) -> str | None:
 
 
 async def build_dashboard(session: AsyncSession, *, days: int = 7) -> dict:
-    """聚合看板数据；days 只影响任务走势与线上指标的时间窗。"""
+    """聚合看板数据；days 影响任务走势、线上指标与问题分布的时间窗。"""
     since = datetime.now(timezone.utc) - timedelta(days=days)
     tasks = (await session.execute(select(EvalTask).order_by(EvalTask.id.desc()).limit(RECENT_TASK_LIMIT))).scalars().all()
     # 按 UTC 天截断，避免会话时区（如 Asia/Shanghai）造成日期错位
     utc_completed_at = EvalTask.completed_at.op("AT TIME ZONE")("UTC")
     daily = (await session.execute(select(func.date_trunc("day", utc_completed_at).label("day"), func.sum(EvalTask.passed_cases), func.sum(EvalTask.total_cases)).where(EvalTask.completed_at.is_not(None), EvalTask.completed_at >= since).group_by("day").order_by("day"))).all()
-    by_status = (await session.execute(select(EvalIssue.status, func.count()).group_by(EvalIssue.status).order_by(EvalIssue.status))).all()
-    by_severity = (await session.execute(select(EvalIssue.severity, func.count()).group_by(EvalIssue.severity).order_by(EvalIssue.severity))).all()
+    by_status = (await session.execute(select(EvalIssue.status, func.count()).where(EvalIssue.created_at >= since).group_by(EvalIssue.status).order_by(EvalIssue.status))).all()
+    by_severity = (await session.execute(select(EvalIssue.severity, func.count()).where(EvalIssue.created_at >= since).group_by(EvalIssue.severity).order_by(EvalIssue.severity))).all()
     changes = (await session.execute(select(AgentChangeRecord).order_by(AgentChangeRecord.id.desc()).limit(RECENT_CHANGE_LIMIT))).scalars().all()
     return {
         "generated_at": datetime.now(timezone.utc).isoformat(),

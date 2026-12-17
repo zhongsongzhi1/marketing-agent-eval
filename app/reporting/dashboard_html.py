@@ -49,7 +49,7 @@ def render_dashboard_html(report: dict) -> str:
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>评测看板</title><style>{BASE_CSS}</style></head>
 <body><div class="wrap"><header><h1>评测看板</h1>
-<div class="sub">时间窗 {report['window']['days']} 天 · 生成于 {_e(report['generated_at'])}</div>
+<div class="sub">统计时间窗 {report['window']['days']} 天（任务走势 / 线上指标 / 问题分布） · 生成于 {_e(report['generated_at'])}</div>
 <div class="badges"><span class="badge neutral">最近任务 {len(report['recent_tasks'])}</span>
 <span class="badge neutral">线上通过率 {_pct(online.get('pass_rate'))}</span>
 <span class="badge neutral">问题总数 {report['issues'].get('total', 0)}</span></div></header>
