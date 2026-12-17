@@ -18,7 +18,7 @@ from app.models import (
     EvalResult,
     EvalTask,
 )
-from app.services import transcript_service
+from app.services import prompt_snapshot, transcript_service
 from app.services.result_scope import exclude_replay_results
 
 COPY_TEXT_KEYS = ("draft", "copy", "text", "sms", "content")
@@ -108,6 +108,9 @@ async def execute_case_run(
         product_snapshot_id=snapshot_id,
         input_data=case_run.input_data,
         started_at=started_at,
+    )
+    agent_run.prompt_content, agent_run.prompt_hash = prompt_snapshot.extract_prompt(
+        task.config_snapshot
     )
     session.add(agent_run)
     await session.flush()

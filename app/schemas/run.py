@@ -17,6 +17,8 @@ class AgentRunRead(BaseModel):
     prompt_version: str | None
     model_version: str | None
     trace_id: str | None
+    prompt_hash: str | None = None
+    prompt_content: str | None = None
     output_data: dict | None
     token_usage: dict | None
     duration_ms: int | None

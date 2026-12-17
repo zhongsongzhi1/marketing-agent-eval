@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import uuid
 
 import pytest
@@ -13,7 +14,7 @@ from app.agent.runner import (
 from app.core.database import AsyncSessionLocal
 from app.main import app
 from app.models import EvalCase, EvalCaseVersion
-from app.services import dataset_service
+from app.services import dataset_service, task_service
 
 EVALUATION_SPECS = {
     "product_accuracy": {
@@ -43,7 +44,11 @@ class BoomRunner:
         raise RuntimeError("agent timeout")
 
 
-async def _prepare_started_task(client: AsyncClient, case_count: int = 1) -> tuple[int, int]:
+async def _prepare_started_task(
+    client: AsyncClient,
+    case_count: int = 1,
+    config_snapshot: dict | None = None,
+) -> tuple[int, int]:
     suffix = _suffix()
     async with AsyncSessionLocal() as session:
         dataset = await dataset_service.create_dataset(
@@ -83,7 +88,8 @@ async def _prepare_started_task(client: AsyncClient, case_count: int = 1) -> tup
             "task_name": "执行链路任务",
             "evaluation_mode": "REGRESSION",
             "dataset_version_ids": [dataset_version_id],
-            "config_snapshot": {"agent": {"version": "V2.0"}, "prompt": {"version": "P3"}},
+            "config_snapshot": config_snapshot
+            or {"agent": {"version": "V2.0"}, "prompt": {"version": "P3"}},
             "evaluator_version": "E1",
         },
     )
@@ -148,6 +154,54 @@ async def test_execute_passes_and_aggregates(client):
     assert task["status"] == "SUCCESS"
     assert task["passed_cases"] == 1
     assert task["gate_status"] == "PASSED"
+
+
+async def test_execute_captures_prompt_snapshot(client):
+    prompt = "你是装修贷营销文案助手，请严格遵循合规要求。"
+    digest = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
+    task_id, case_run_id = await _prepare_started_task(
+        client,
+        config_snapshot={
+            "agent": {"version": "V2.0"},
+            "prompt": {"version": "P3", "content": prompt, "hash": digest},
+        },
+    )
+    app.dependency_overrides[get_agent_runner] = lambda: StaticAgentRunner(
+        {"draft": "家装贷款 利率3.5% 额度300000 申请便捷"}
+    )
+
+    resp = await client.post(f"/tasks/{task_id}/runs/{case_run_id}/execute")
+    assert resp.status_code == 200
+    run = resp.json()["agent_run"]
+    assert run["prompt_content"] == prompt
+    assert run["prompt_hash"] == digest
+
+    # 仅声明版本、没有内容的旧配置保持兼容，快照为空
+    legacy_task_id, legacy_case_run_id = await _prepare_started_task(client)
+    resp = await client.post(
+        f"/tasks/{legacy_task_id}/runs/{legacy_case_run_id}/execute"
+    )
+    legacy_run = resp.json()["agent_run"]
+    assert legacy_run["prompt_content"] is None
+    assert legacy_run["prompt_hash"] is None
+
+
+async def test_task_rejects_prompt_hash_mismatch() -> None:
+    async with AsyncSessionLocal() as session:
+        try:
+            await task_service.create_task(
+                session,
+                task_code=f"EXE-TASK-{_suffix()}",
+                task_name="非法快照任务",
+                evaluation_mode="REGRESSION",
+                dataset_version_ids=[],
+                config_snapshot={"prompt": {"content": "hello", "hash": "not-a-hash"}},
+            )
+            raise AssertionError("prompt hash mismatch must be rejected")
+        except task_service.InvalidConfigSnapshotError as exc:
+            assert "does not match" in str(exc)
+        finally:
+            await session.rollback()
 
 
 async def test_execute_detects_compliance_violation(client):

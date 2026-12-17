@@ -18,7 +18,12 @@ from app.models import (
     EvalResult,
     EvalTask,
 )
-from app.services import execution_service, online_eval_service, transcript_service
+from app.services import (
+    execution_service,
+    online_eval_service,
+    prompt_snapshot,
+    transcript_service,
+)
 
 RUN_MODE_REPLAY = "REPLAY"
 
@@ -130,6 +135,10 @@ async def replay_agent_run(
         input_data=input_data,
         started_at=started_at,
     )
+    # 优先继承源运行的提示词快照；源缺失时用继承/覆盖后的配置兜底
+    fallback_content, fallback_hash = prompt_snapshot.extract_prompt(resolved_config)
+    replay.prompt_content = source.prompt_content or fallback_content
+    replay.prompt_hash = source.prompt_hash or fallback_hash
     session.add(replay)
     # 服务内显式提交：先把 RUNNING 落库再调外部 Agent，避免回放期间长期持有事务/连接
     await session.commit()
