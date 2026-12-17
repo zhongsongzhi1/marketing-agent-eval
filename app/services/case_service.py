@@ -2,10 +2,11 @@
 
 from datetime import datetime, timezone
 
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import EvalCase, EvalCaseTag, EvalCaseVersion
+from app.services.query_utils import like_pattern
 
 
 class CaseServiceError(ValueError):
@@ -43,22 +44,28 @@ async def get_case(session: AsyncSession, case_id: int) -> EvalCase:
     return case
 
 
-async def list_cases(
-    session: AsyncSession,
+CASE_SORTS = {
+    "id_asc": (EvalCase.id.asc(),),
+    "id_desc": (EvalCase.id.desc(),),
+    "created_at_desc": (EvalCase.created_at.desc(), EvalCase.id.desc()),
+    "created_at_asc": (EvalCase.created_at.asc(), EvalCase.id.asc()),
+}
+
+
+def _case_conditions(
     *,
-    category: str | None = None,
-    status: str | None = None,
-    approval_status: str | None = None,
-    limit: int = 20,
-    offset: int = 0,
-) -> list[EvalCase]:
-    statement = select(EvalCase)
+    category: str | None,
+    status: str | None,
+    approval_status: str | None,
+    keyword: str | None,
+) -> list:
+    conditions = []
     if category is not None:
-        statement = statement.where(EvalCase.category == category)
+        conditions.append(EvalCase.category == category)
     if status is not None:
-        statement = statement.where(EvalCase.status == status)
+        conditions.append(EvalCase.status == status)
     if approval_status is not None:
-        statement = statement.where(
+        conditions.append(
             select(EvalCaseVersion.id)
             .where(
                 EvalCaseVersion.case_id == EvalCase.id,
@@ -66,10 +73,60 @@ async def list_cases(
             )
             .exists()
         )
+    if keyword and keyword.strip():
+        pattern = like_pattern(keyword)
+        conditions.append(
+            or_(
+                EvalCase.case_code.ilike(pattern, escape="\\"),
+                EvalCase.case_name.ilike(pattern, escape="\\"),
+            )
+        )
+    return conditions
+
+
+async def list_cases(
+    session: AsyncSession,
+    *,
+    category: str | None = None,
+    status: str | None = None,
+    approval_status: str | None = None,
+    keyword: str | None = None,
+    sort: str = "id_asc",
+    limit: int = 20,
+    offset: int = 0,
+) -> list[EvalCase]:
+    statement = select(EvalCase).where(
+        *_case_conditions(
+            category=category,
+            status=status,
+            approval_status=approval_status,
+            keyword=keyword,
+        )
+    )
+    order = CASE_SORTS.get(sort, CASE_SORTS["id_asc"])
     result = await session.execute(
-        statement.order_by(EvalCase.id).limit(limit).offset(offset)
+        statement.order_by(*order).limit(limit).offset(offset)
     )
     return list(result.scalars().all())
+
+
+async def count_cases(
+    session: AsyncSession,
+    *,
+    category: str | None = None,
+    status: str | None = None,
+    approval_status: str | None = None,
+    keyword: str | None = None,
+) -> int:
+    statement = select(func.count()).select_from(EvalCase).where(
+        *_case_conditions(
+            category=category,
+            status=status,
+            approval_status=approval_status,
+            keyword=keyword,
+        )
+    )
+    return int(await session.scalar(statement) or 0)
 
 
 async def update_case(

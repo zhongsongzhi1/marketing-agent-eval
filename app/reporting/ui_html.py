@@ -1,7 +1,7 @@
 """只读浏览页面渲染：纯 f-string 拼接自包含 HTML，动态内容一律转义。"""
 
 import json
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from html import escape
 from urllib.parse import quote
 
@@ -16,10 +16,35 @@ td a{color:var(--brand);text-decoration:none}
 .pager .off{color:var(--muted)}
 .filters{display:flex;gap:12px;flex-wrap:wrap;align-items:flex-end;margin-bottom:16px;font-size:13px}
 .filters label{display:flex;flex-direction:column;gap:4px;color:var(--muted);font-size:12px}
-.filters input{padding:5px 8px;border:1px solid var(--line);border-radius:8px;font-size:13px;min-width:150px}
+.filters input,.filters select{padding:5px 8px;border:1px solid var(--line);border-radius:8px;font-size:13px;min-width:150px;background:#fff}
 .filters button{padding:6px 14px;border:1px solid var(--brand);background:#fff;color:var(--brand);border-radius:8px;font-size:13px;cursor:pointer}
 .filters a{color:var(--muted);text-decoration:none;padding-bottom:6px}
 """
+
+LOCAL_TZ = timezone(timedelta(hours=8))
+
+TASK_SORT_OPTIONS = (
+    ("id_desc", "最新创建（ID 倒序）"),
+    ("id_asc", "最早创建（ID 正序）"),
+    ("created_at_desc", "创建时间倒序"),
+    ("created_at_asc", "创建时间正序"),
+    ("completed_at_desc", "完成时间倒序"),
+    ("completed_at_asc", "完成时间正序"),
+)
+
+CASE_SORT_OPTIONS = (
+    ("id_asc", "最早创建（ID 正序）"),
+    ("id_desc", "最新创建（ID 倒序）"),
+    ("created_at_desc", "创建时间倒序"),
+    ("created_at_asc", "创建时间正序"),
+)
+
+ISSUE_SORT_OPTIONS = (
+    ("id_desc", "最新创建（ID 倒序）"),
+    ("id_asc", "最早创建（ID 正序）"),
+    ("created_at_desc", "创建时间倒序"),
+    ("created_at_asc", "创建时间正序"),
+)
 
 NAV_LINKS = (
     ("/ui", "总览"),
@@ -42,9 +67,13 @@ def _e(value) -> str:
 
 
 def _dt(value) -> str:
-    """时间格式化，非时间类型退化为普通转义展示。"""
+    """时间统一转为北京时间展示；非时间类型退化为普通转义展示。"""
 
-    return value.strftime("%Y-%m-%d %H:%M:%S") if isinstance(value, datetime) else _e(value)
+    if not isinstance(value, datetime):
+        return _e(value)
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value.astimezone(LOCAL_TZ).strftime("%Y-%m-%d %H:%M:%S")
 
 
 def _badge(status) -> str:
@@ -108,23 +137,59 @@ def _query(params: dict, offset: int, limit: int) -> str:
     return "&".join(f"{quote(str(k))}={quote(str(v))}" for k, v in items)
 
 
-def _pager(base: str, params: dict, limit: int, offset: int) -> str:
+def _sort_value(value: str | None, options: tuple, default: str) -> str:
+    """非法排序参数回退默认值，保证下拉框与实际排序一致。"""
+
+    valid = {key for key, _ in options}
+    return value if value in valid else default
+
+
+def _pager(
+    base: str, params: dict, limit: int, offset: int, total: int | None = None
+) -> str:
     prev = (
         f'<a href="{base}?{_query(params, max(offset - limit, 0), limit)}">上一页</a>'
         if offset > 0
         else '<span class="off">上一页</span>'
     )
-    nxt = f'<a href="{base}?{_query(params, offset + limit, limit)}">下一页</a>'
-    return f'<div class="pager">{prev}<span class="off">偏移 {offset} · 每页 {limit}</span>{nxt}</div>'
+    has_next = offset + limit < total if total is not None else True
+    nxt = (
+        f'<a href="{base}?{_query(params, offset + limit, limit)}">下一页</a>'
+        if has_next
+        else '<span class="off">下一页</span>'
+    )
+    summary = f"共 {int(total)} 条 · " if total is not None else ""
+    return (
+        f'<div class="pager">{prev}'
+        f'<span class="off">{summary}偏移 {offset} · 每页 {limit}</span>'
+        f"{nxt}</div>"
+    )
 
 
-def _filters(action: str, fields: list[tuple[str, str]], current: dict, limit: int) -> str:
+def _filters(
+    action: str,
+    fields: list[tuple[str, str]],
+    current: dict,
+    limit: int,
+    selects: list[tuple[str, str, tuple]] | None = None,
+) -> str:
     inputs = "".join(
         f'<label>{escape(label)}<input type="text" name="{escape(name)}" value="{escape(str(current.get(name) or ""))}"></label>'
         for name, label in fields
     )
+    select_html = ""
+    for name, label, options in selects or []:
+        selected = str(current.get(name) or "")
+        opts = "".join(
+            f'<option value="{escape(value)}"{" selected" if value == selected else ""}>'
+            f"{escape(text)}</option>"
+            for value, text in options
+        )
+        select_html += (
+            f'<label>{escape(label)}<select name="{escape(name)}">{opts}</select></label>'
+        )
     return (
-        f'<form class="filters" method="get" action="{action}">{inputs}'
+        f'<form class="filters" method="get" action="{action}">{inputs}{select_html}'
         f'<input type="hidden" name="limit" value="{limit}">'
         '<button type="submit">筛选</button>'
         f'<a href="{action}">重置</a></form>'
@@ -144,7 +209,7 @@ def _page(title: str, subtitle: str, body: str) -> str:
 <div class="sub">{escape(subtitle)}</div>
 <div class="badges">{nav}</div></header>
 {body}
-<footer>Marketing Agent Evaluation · 服务端渲染的只读浏览页面</footer>
+<footer>Marketing Agent Evaluation · 服务端渲染的只读浏览页面 · 时间均为北京时间（UTC+8）</footer>
 </div></body></html>"""
 
 
@@ -179,12 +244,15 @@ def render_overview(counts: dict) -> str:
 def render_task_list(
     tasks: list,
     *,
+    keyword: str | None,
     status: str | None,
     evaluation_mode: str | None,
+    sort: str,
+    total: int,
     limit: int,
     offset: int,
 ) -> str:
-    """任务列表：支持状态与评测模式过滤。"""
+    """任务列表：支持关键字搜索、状态与评测模式过滤、排序与总数。"""
 
     rows = [
         [
@@ -199,22 +267,163 @@ def render_task_list(
         ]
         for task in tasks
     ]
-    current = {"status": status, "evaluation_mode": evaluation_mode}
+    current = {
+        "q": keyword,
+        "status": status,
+        "evaluation_mode": evaluation_mode,
+        "sort": _sort_value(sort, TASK_SORT_OPTIONS, "id_desc"),
+    }
     body = (
         "<section><h2>任务列表</h2>"
-        + _filters("/ui/tasks", [("status", "状态"), ("evaluation_mode", "评测模式")], current, limit)
+        + _filters(
+            "/ui/tasks",
+            [("q", "关键字"), ("status", "状态"), ("evaluation_mode", "评测模式")],
+            current,
+            limit,
+            selects=[("sort", "排序", TASK_SORT_OPTIONS)],
+        )
         + _table(
             ["ID", "task_code", "task_name", "evaluation_mode", "status", "gate_status", "总数 / 成功 / 通过", "created_at"],
             rows,
         )
-        + _pager("/ui/tasks", current, limit, offset)
+        + _pager("/ui/tasks", current, limit, offset, total)
         + "</section>"
     )
-    return _page("任务浏览", f"当前展示 {len(tasks)} 条任务", body)
+    return _page("任务浏览", f"共 {int(total)} 条任务，本页展示 {len(tasks)} 条", body)
 
 
-def render_task_detail(task) -> str:
-    """任务详情：元数据、聚合计数与配置快照。"""
+def _case_run_section(
+    task,
+    case_runs: list,
+    case_info: dict,
+    agent_runs: dict,
+    results_by_run: dict,
+) -> str:
+    """任务执行明细：Case Run 一览与逐条评测结果、Agent 输出。"""
+
+    if not case_runs:
+        return "<section><h2>执行明细</h2><div class=\"sub\">暂无 Case Run</div></section>"
+
+    rows = []
+    for case_run in case_runs:
+        info = case_info.get(case_run.case_version_id)
+        case_cell = (
+            f'<a href="/ui/cases/{int(info["case_id"])}">{escape(str(info["case_code"]))}</a>'
+            if info
+            else "-"
+        )
+        results = results_by_run.get(case_run.id, [])
+        failed = sum(1 for item in results if item.status in ("FAIL", "ERROR"))
+        result_cell = (
+            f"{len(results)} 项" + (f" · {failed} 失败" if failed else "")
+            if results
+            else "-"
+        )
+        agent_run = agent_runs.get(case_run.id)
+        agent_cell = (
+            f"#{int(agent_run.id)} {_badge(agent_run.status)}" if agent_run else "-"
+        )
+        error_cell = "-"
+        if case_run.error_code or case_run.error_message:
+            error_cell = _e(
+                ": ".join(
+                    str(part)
+                    for part in (case_run.error_code, case_run.error_message)
+                    if part
+                )
+            )
+        rows.append(
+            [
+                _e(case_run.id),
+                case_cell,
+                _e(info["version"]) if info else "-",
+                _badge(case_run.run_status),
+                agent_cell,
+                _e(result_cell),
+                _e(case_run.duration_ms),
+                error_cell,
+                _dt(case_run.completed_at),
+            ]
+        )
+
+    blocks = []
+    for case_run in case_runs:
+        info = case_info.get(case_run.case_version_id)
+        title = f"Case Run #{int(case_run.id)}"
+        if info:
+            title += f" · {info['case_code']} v{info['version']}"
+        parts = [f'<div class="case"><h3>{escape(title)}</h3>']
+        agent_run = agent_runs.get(case_run.id)
+        if agent_run is not None:
+            parts.append(
+                _grid(
+                    [
+                        ("agent_run_id", _e(agent_run.id)),
+                        ("status", _badge(agent_run.status)),
+                        ("trace_id", _e(agent_run.trace_id)),
+                        ("duration_ms", _e(agent_run.duration_ms)),
+                        ("error_message", _e(agent_run.error_message)),
+                    ]
+                )
+            )
+            if agent_run.output_data:
+                parts.append(
+                    "<details><summary>Agent 输出</summary>"
+                    + _json_block(agent_run.output_data)
+                    + "</details>"
+                )
+        results = results_by_run.get(case_run.id, [])
+        result_rows = [
+            [
+                _e(item.metric_name),
+                _e(item.evaluator_name),
+                _e(item.evaluator_type),
+                _badge(item.status),
+                _e(item.score),
+                _json_details("查看", item.details),
+                _dt(item.created_at),
+            ]
+            for item in results
+        ]
+        if result_rows:
+            parts.append(
+                _table(
+                    ["metric_name", "evaluator_name", "evaluator_type", "status", "score", "details", "created_at"],
+                    result_rows,
+                )
+            )
+        else:
+            parts.append('<div class="sub">暂无评测结果</div>')
+        parts.append("</div>")
+        blocks.append("".join(parts))
+
+    truncated = ""
+    if task.total_cases and len(case_runs) < task.total_cases:
+        truncated = (
+            f'<div class="sub">仅展示前 {len(case_runs)} 条，任务共 {int(task.total_cases)} 条</div>'
+        )
+    return (
+        "<section><h2>执行明细</h2>"
+        + truncated
+        + _table(
+            ["case_run_id", "用例", "版本", "run_status", "agent_run", "评测结果", "耗时(ms)", "错误", "completed_at"],
+            rows,
+        )
+        + "<h2>评测结果明细</h2>"
+        + "".join(blocks)
+        + "</section>"
+    )
+
+
+def render_task_detail(
+    task,
+    *,
+    case_runs: list | None = None,
+    case_info: dict | None = None,
+    agent_runs: dict | None = None,
+    results_by_run: dict | None = None,
+) -> str:
+    """任务详情：元数据、聚合计数、配置快照与执行明细。"""
 
     meta = [
         ("task_code", _e(task.task_code)),
@@ -249,6 +458,13 @@ def render_task_detail(task) -> str:
             f'<div class="badges"><a class="badge neutral" href="/tasks/{int(task.id)}/report">查看 HTML 报告</a></div>'
             "</section>",
             f'<section><h2>执行统计</h2><div class="cards">{card_html}</div></section>',
+            _case_run_section(
+                task,
+                case_runs or [],
+                case_info or {},
+                agent_runs or {},
+                results_by_run or {},
+            ),
             f"<section><h2>配置快照</h2>{_json_block(task.config_snapshot)}</section>",
         ]
     )
@@ -258,9 +474,12 @@ def render_task_detail(task) -> str:
 def render_case_list(
     items: list,
     *,
+    keyword: str | None,
     category: str | None,
     status: str | None,
     approval_status: str | None,
+    sort: str,
+    total: int,
     limit: int,
     offset: int,
 ) -> str:
@@ -280,23 +499,35 @@ def render_case_list(
                 _dt(case.created_at),
             ]
         )
-    current = {"category": category, "status": status, "approval_status": approval_status}
+    current = {
+        "q": keyword,
+        "category": category,
+        "status": status,
+        "approval_status": approval_status,
+        "sort": _sort_value(sort, CASE_SORT_OPTIONS, "id_asc"),
+    }
     body = (
         "<section><h2>用例列表</h2>"
         + _filters(
             "/ui/cases",
-            [("category", "分类"), ("status", "状态"), ("approval_status", "审核状态")],
+            [
+                ("q", "关键字"),
+                ("category", "分类"),
+                ("status", "状态"),
+                ("approval_status", "审核状态"),
+            ],
             current,
             limit,
+            selects=[("sort", "排序", CASE_SORT_OPTIONS)],
         )
         + _table(
             ["ID", "case_code", "case_name", "category", "status", "最新版本", "审核状态", "created_at"],
             rows,
         )
-        + _pager("/ui/cases", current, limit, offset)
+        + _pager("/ui/cases", current, limit, offset, total)
         + "</section>"
     )
-    return _page("用例浏览", f"当前展示 {len(items)} 条用例", body)
+    return _page("用例浏览", f"共 {int(total)} 条用例，本页展示 {len(items)} 条", body)
 
 
 def render_case_detail(case, versions: list) -> str:
@@ -344,13 +575,16 @@ def render_case_detail(case, versions: list) -> str:
 def render_issue_list(
     issues: list,
     *,
+    keyword: str | None,
     status: str | None,
     severity: str | None,
     business_issue_type: str | None,
+    sort: str,
+    total: int,
     limit: int,
     offset: int,
 ) -> str:
-    """问题列表：支持状态、严重度与业务类型过滤。"""
+    """问题列表：支持关键字搜索、状态、严重度与业务类型过滤、排序与总数。"""
 
     rows = [
         [
@@ -365,23 +599,35 @@ def render_issue_list(
         ]
         for issue in issues
     ]
-    current = {"status": status, "severity": severity, "business_issue_type": business_issue_type}
+    current = {
+        "q": keyword,
+        "status": status,
+        "severity": severity,
+        "business_issue_type": business_issue_type,
+        "sort": _sort_value(sort, ISSUE_SORT_OPTIONS, "id_desc"),
+    }
     body = (
         "<section><h2>问题列表</h2>"
         + _filters(
             "/ui/issues",
-            [("status", "状态"), ("severity", "严重度"), ("business_issue_type", "业务类型")],
+            [
+                ("q", "关键字"),
+                ("status", "状态"),
+                ("severity", "严重度"),
+                ("business_issue_type", "业务类型"),
+            ],
             current,
             limit,
+            selects=[("sort", "排序", ISSUE_SORT_OPTIONS)],
         )
         + _table(
             ["ID", "issue_code", "title", "business_issue_type", "severity", "status", "confirmed_root_cause", "created_at"],
             rows,
         )
-        + _pager("/ui/issues", current, limit, offset)
+        + _pager("/ui/issues", current, limit, offset, total)
         + "</section>"
     )
-    return _page("问题浏览", f"当前展示 {len(issues)} 条问题", body)
+    return _page("问题浏览", f"共 {int(total)} 条问题，本页展示 {len(issues)} 条", body)
 
 
 def render_issue_detail(issue, analyses: list, evidence: list, issue_cases: list) -> str:

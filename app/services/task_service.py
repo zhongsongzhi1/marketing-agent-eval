@@ -2,7 +2,7 @@
 
 from datetime import datetime, timezone
 
-from sqlalchemy import func, select, text, update
+from sqlalchemy import func, or_, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import (
@@ -14,6 +14,7 @@ from app.models import (
     EvalTaskDataset,
 )
 from app.services import prompt_snapshot
+from app.services.query_utils import like_pattern
 from app.services.result_scope import NON_REPLAY_RESULT_SQL
 
 STATUS_PENDING = "PENDING"
@@ -183,23 +184,79 @@ async def get_task(session: AsyncSession, task_id: int) -> EvalTask:
     return task
 
 
+TASK_SORTS = {
+    "id_desc": (EvalTask.id.desc(),),
+    "id_asc": (EvalTask.id.asc(),),
+    "created_at_desc": (EvalTask.created_at.desc(), EvalTask.id.desc()),
+    "created_at_asc": (EvalTask.created_at.asc(), EvalTask.id.asc()),
+    "completed_at_desc": (
+        EvalTask.completed_at.desc().nulls_last(),
+        EvalTask.id.desc(),
+    ),
+    "completed_at_asc": (
+        EvalTask.completed_at.asc().nulls_last(),
+        EvalTask.id.asc(),
+    ),
+}
+
+
+def _task_conditions(
+    *,
+    evaluation_mode: str | None,
+    status: str | None,
+    keyword: str | None,
+) -> list:
+    conditions = []
+    if evaluation_mode is not None:
+        conditions.append(EvalTask.evaluation_mode == evaluation_mode)
+    if status is not None:
+        conditions.append(EvalTask.status == status)
+    if keyword and keyword.strip():
+        pattern = like_pattern(keyword)
+        conditions.append(
+            or_(
+                EvalTask.task_code.ilike(pattern, escape="\\"),
+                EvalTask.task_name.ilike(pattern, escape="\\"),
+            )
+        )
+    return conditions
+
+
 async def list_tasks(
     session: AsyncSession,
     *,
     evaluation_mode: str | None = None,
     status: str | None = None,
+    keyword: str | None = None,
+    sort: str = "id_desc",
     limit: int = 20,
     offset: int = 0,
 ) -> list[EvalTask]:
-    statement = select(EvalTask)
-    if evaluation_mode is not None:
-        statement = statement.where(EvalTask.evaluation_mode == evaluation_mode)
-    if status is not None:
-        statement = statement.where(EvalTask.status == status)
+    statement = select(EvalTask).where(
+        *_task_conditions(
+            evaluation_mode=evaluation_mode, status=status, keyword=keyword
+        )
+    )
+    order = TASK_SORTS.get(sort, TASK_SORTS["id_desc"])
     result = await session.execute(
-        statement.order_by(EvalTask.id.desc()).limit(limit).offset(offset)
+        statement.order_by(*order).limit(limit).offset(offset)
     )
     return list(result.scalars().all())
+
+
+async def count_tasks(
+    session: AsyncSession,
+    *,
+    evaluation_mode: str | None = None,
+    status: str | None = None,
+    keyword: str | None = None,
+) -> int:
+    statement = select(func.count()).select_from(EvalTask).where(
+        *_task_conditions(
+            evaluation_mode=evaluation_mode, status=status, keyword=keyword
+        )
+    )
+    return int(await session.scalar(statement) or 0)
 
 
 async def list_task_datasets(

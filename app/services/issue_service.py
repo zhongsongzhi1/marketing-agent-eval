@@ -3,7 +3,7 @@
 import uuid
 from datetime import datetime, timezone
 
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import (
@@ -15,6 +15,7 @@ from app.models import (
     EvalIssueEvidence,
     EvalResult,
 )
+from app.services.query_utils import like_pattern
 from app.services.result_scope import exclude_replay_results
 
 STATUS_PENDING = "PENDING"
@@ -58,26 +59,82 @@ async def get_issue(session: AsyncSession, issue_id: int) -> EvalIssue:
     return issue
 
 
+ISSUE_SORTS = {
+    "id_desc": (EvalIssue.id.desc(),),
+    "id_asc": (EvalIssue.id.asc(),),
+    "created_at_desc": (EvalIssue.created_at.desc(), EvalIssue.id.desc()),
+    "created_at_asc": (EvalIssue.created_at.asc(), EvalIssue.id.asc()),
+}
+
+
+def _issue_conditions(
+    *,
+    status: str | None,
+    severity: str | None,
+    business_issue_type: str | None,
+    keyword: str | None,
+) -> list:
+    conditions = []
+    if status is not None:
+        conditions.append(EvalIssue.status == status)
+    if severity is not None:
+        conditions.append(EvalIssue.severity == severity)
+    if business_issue_type is not None:
+        conditions.append(EvalIssue.business_issue_type == business_issue_type)
+    if keyword and keyword.strip():
+        pattern = like_pattern(keyword)
+        conditions.append(
+            or_(
+                EvalIssue.issue_code.ilike(pattern, escape="\\"),
+                EvalIssue.title.ilike(pattern, escape="\\"),
+            )
+        )
+    return conditions
+
+
 async def list_issues(
     session: AsyncSession,
     *,
     status: str | None = None,
     severity: str | None = None,
     business_issue_type: str | None = None,
+    keyword: str | None = None,
+    sort: str = "id_desc",
     limit: int = 20,
     offset: int = 0,
 ) -> list[EvalIssue]:
-    statement = select(EvalIssue)
-    if status is not None:
-        statement = statement.where(EvalIssue.status == status)
-    if severity is not None:
-        statement = statement.where(EvalIssue.severity == severity)
-    if business_issue_type is not None:
-        statement = statement.where(EvalIssue.business_issue_type == business_issue_type)
+    statement = select(EvalIssue).where(
+        *_issue_conditions(
+            status=status,
+            severity=severity,
+            business_issue_type=business_issue_type,
+            keyword=keyword,
+        )
+    )
+    order = ISSUE_SORTS.get(sort, ISSUE_SORTS["id_desc"])
     result = await session.execute(
-        statement.order_by(EvalIssue.id.desc()).limit(limit).offset(offset)
+        statement.order_by(*order).limit(limit).offset(offset)
     )
     return list(result.scalars().all())
+
+
+async def count_issues(
+    session: AsyncSession,
+    *,
+    status: str | None = None,
+    severity: str | None = None,
+    business_issue_type: str | None = None,
+    keyword: str | None = None,
+) -> int:
+    statement = select(func.count()).select_from(EvalIssue).where(
+        *_issue_conditions(
+            status=status,
+            severity=severity,
+            business_issue_type=business_issue_type,
+            keyword=keyword,
+        )
+    )
+    return int(await session.scalar(statement) or 0)
 
 
 async def create_issue(
