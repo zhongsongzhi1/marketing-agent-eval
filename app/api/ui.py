@@ -6,11 +6,22 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
-from app.models import EvalCase, EvalCaseVersion, EvalDataset, EvalIssue, EvalTask
+from app.models import (
+    AgentRun,
+    EvalCase,
+    EvalCaseVersion,
+    EvalDataset,
+    EvalIssue,
+    EvalResult,
+    EvalTask,
+)
 from app.reporting import ui_html
 from app.services import case_service, issue_service, task_service
+from app.services.result_scope import exclude_replay_results
 
 router = APIRouter(prefix="/ui", tags=["UI"])
+
+CASE_RUN_DETAIL_LIMIT = 100
 
 
 async def _count(session: AsyncSession, model) -> int:
@@ -41,62 +52,148 @@ async def overview_page(db: AsyncSession = Depends(get_db)):
 
 @router.get("/tasks", response_class=HTMLResponse)
 async def task_list_page(
+    q: str | None = Query(default=None),
     status: str | None = Query(default=None),
     evaluation_mode: str | None = Query(default=None),
+    sort: str = Query(default="id_desc"),
     limit: int = Query(default=20, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
     db: AsyncSession = Depends(get_db),
 ):
-    """任务列表：过滤条件原样交给任务服务，页面只负责渲染。"""
+    """任务列表：支持关键字搜索、过滤、排序与总数统计。"""
 
+    filters = {
+        "status": status,
+        "evaluation_mode": evaluation_mode,
+        "keyword": q,
+    }
     tasks = await task_service.list_tasks(
-        db,
-        status=status,
-        evaluation_mode=evaluation_mode,
-        limit=limit,
-        offset=offset,
+        db, **filters, sort=sort, limit=limit, offset=offset
     )
+    total = await task_service.count_tasks(db, **filters)
     return HTMLResponse(
         content=ui_html.render_task_list(
             tasks,
+            keyword=q,
             status=status,
             evaluation_mode=evaluation_mode,
+            sort=sort,
+            total=total,
             limit=limit,
             offset=offset,
         )
     )
 
 
+async def _load_task_execution_details(
+    db: AsyncSession, task_id: int
+) -> tuple[list, dict, dict, dict]:
+    """取任务下的 Case Run、用例信息、非回放 AgentRun 与评测结果明细。"""
+
+    case_runs = await task_service.list_case_runs(
+        db, task_id, limit=CASE_RUN_DETAIL_LIMIT
+    )
+    if not case_runs:
+        return case_runs, {}, {}, {}
+
+    case_run_ids = [item.id for item in case_runs]
+    version_ids = {item.case_version_id for item in case_runs}
+    rows = (
+        await db.execute(
+            select(
+                EvalCaseVersion.id,
+                EvalCaseVersion.version,
+                EvalCase.id,
+                EvalCase.case_code,
+                EvalCase.case_name,
+            )
+            .join(EvalCase, EvalCase.id == EvalCaseVersion.case_id)
+            .where(EvalCaseVersion.id.in_(version_ids))
+        )
+    ).all()
+    case_info = {
+        row[0]: {
+            "version": row[1],
+            "case_id": row[2],
+            "case_code": row[3],
+            "case_name": row[4],
+        }
+        for row in rows
+    }
+
+    runs = (
+        await db.execute(
+            select(AgentRun)
+            .where(
+                AgentRun.case_run_id.in_(case_run_ids),
+                AgentRun.run_mode != "REPLAY",
+            )
+            .order_by(AgentRun.id)
+        )
+    ).scalars()
+    agent_runs = {run.case_run_id: run for run in runs}
+
+    results = (
+        await db.execute(
+            select(EvalResult)
+            .where(
+                EvalResult.case_run_id.in_(case_run_ids),
+                exclude_replay_results(),
+            )
+            .order_by(EvalResult.case_run_id, EvalResult.metric_name)
+        )
+    ).scalars()
+    results_by_run: dict[int, list] = {}
+    for result in results:
+        results_by_run.setdefault(result.case_run_id, []).append(result)
+    return case_runs, case_info, agent_runs, results_by_run
+
+
 @router.get("/tasks/{task_id}", response_class=HTMLResponse)
 async def task_detail_page(task_id: int, db: AsyncSession = Depends(get_db)):
-    """任务详情：元数据、聚合计数、配置快照与 HTML 报告入口。"""
+    """任务详情：元数据、聚合计数、配置快照、执行明细与报告入口。"""
 
     try:
         task = await task_service.get_task(db, task_id)
     except task_service.TaskNotFoundError as exc:
         return _not_found(str(exc), "/ui/tasks", "返回任务列表")
-    return HTMLResponse(content=ui_html.render_task_detail(task))
+    case_runs, case_info, agent_runs, results_by_run = (
+        await _load_task_execution_details(db, task_id)
+    )
+    return HTMLResponse(
+        content=ui_html.render_task_detail(
+            task,
+            case_runs=case_runs,
+            case_info=case_info,
+            agent_runs=agent_runs,
+            results_by_run=results_by_run,
+        )
+    )
 
 
 @router.get("/cases", response_class=HTMLResponse)
 async def case_list_page(
+    q: str | None = Query(default=None),
     category: str | None = Query(default=None),
     status: str | None = Query(default=None),
     approval_status: str | None = Query(default=None),
+    sort: str = Query(default="id_asc"),
     limit: int = Query(default=20, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
     db: AsyncSession = Depends(get_db),
 ):
     """用例列表：按页取用例后逐条补最新版本，默认 20 条以内避免查询放大。"""
 
+    filters = {
+        "category": category,
+        "status": status,
+        "approval_status": approval_status,
+        "keyword": q,
+    }
     cases = await case_service.list_cases(
-        db,
-        category=category,
-        status=status,
-        approval_status=approval_status,
-        limit=limit,
-        offset=offset,
+        db, **filters, sort=sort, limit=limit, offset=offset
     )
+    total = await case_service.count_cases(db, **filters)
     items = []
     for case in cases:
         latest = await db.scalar(
@@ -109,9 +206,12 @@ async def case_list_page(
     return HTMLResponse(
         content=ui_html.render_case_list(
             items,
+            keyword=q,
             category=category,
             status=status,
             approval_status=approval_status,
+            sort=sort,
+            total=total,
             limit=limit,
             offset=offset,
         )
@@ -132,29 +232,36 @@ async def case_detail_page(case_id: int, db: AsyncSession = Depends(get_db)):
 
 @router.get("/issues", response_class=HTMLResponse)
 async def issue_list_page(
+    q: str | None = Query(default=None),
     status: str | None = Query(default=None),
     severity: str | None = Query(default=None),
     business_issue_type: str | None = Query(default=None),
+    sort: str = Query(default="id_desc"),
     limit: int = Query(default=20, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
     db: AsyncSession = Depends(get_db),
 ):
-    """问题列表：状态、严重度与业务类型过滤。"""
+    """问题列表：支持关键字搜索、过滤、排序与总数统计。"""
 
+    filters = {
+        "status": status,
+        "severity": severity,
+        "business_issue_type": business_issue_type,
+        "keyword": q,
+    }
     issues = await issue_service.list_issues(
-        db,
-        status=status,
-        severity=severity,
-        business_issue_type=business_issue_type,
-        limit=limit,
-        offset=offset,
+        db, **filters, sort=sort, limit=limit, offset=offset
     )
+    total = await issue_service.count_issues(db, **filters)
     return HTMLResponse(
         content=ui_html.render_issue_list(
             issues,
+            keyword=q,
             status=status,
             severity=severity,
             business_issue_type=business_issue_type,
+            sort=sort,
+            total=total,
             limit=limit,
             offset=offset,
         )
