@@ -3,7 +3,6 @@ from decimal import Decimal
 
 from sqlalchemy import (
     BigInteger,
-    CheckConstraint,
     DateTime,
     ForeignKey,
     Index,
@@ -26,13 +25,7 @@ class EvalIssue(Base):
     __tablename__ = "eval_issue"
 
     __table_args__ = (
-        # 问题必须能追溯到至少一个来源，避免空壳问题记录
-        CheckConstraint(
-            "source_run_id IS NOT NULL"
-            " OR source_case_run_id IS NOT NULL"
-            " OR source_eval_result_id IS NOT NULL",
-            name="ck_eval_issue_has_source",
-        ),
+        # 来源校验在 issue_service 创建时执行；来源运行/结果被删除后问题保留，来源字段置空
         Index("ix_eval_issue_status_severity", "status", "severity"),
         # 一条评测结果最多产生一个问题
         UniqueConstraint(

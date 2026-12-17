@@ -8,7 +8,7 @@ from sqlalchemy import text
 from app.agent.runner import StaticAgentRunner, get_agent_runner
 from app.core.database import AsyncSessionLocal
 from app.main import app
-from app.models import EvalCase, EvalCaseVersion
+from app.models import AgentRun, EvalCase, EvalCaseVersion, EvalIssue
 from app.services import dataset_service
 
 SPECS = {
@@ -292,3 +292,50 @@ async def test_link_regression_case_and_filter(client):
 
     resp = await client.get("/issues/99999999")
     assert resp.status_code == 404
+
+
+async def test_issue_survives_source_run_deletion() -> None:
+    suffix = _suffix()
+    issue_code = f"ISS-DEL-{suffix}"
+    run_code = f"ISS-DEL-RUN-{suffix}"
+    try:
+        async with AsyncSessionLocal() as session:
+            constraints = await session.scalar(text(
+                "select count(*) from pg_constraint"
+                " where conname = 'ck_eval_issue_has_source'"
+            ))
+            assert constraints == 0
+            run = AgentRun(run_code=run_code, run_mode="PRODUCTION", status="SUCCESS")
+            session.add(run)
+            await session.flush()
+            issue = EvalIssue(
+                issue_code=issue_code,
+                title="来源运行待删除",
+                business_issue_type="MARKETING_COMPLIANCE",
+                severity="HIGH",
+                source_type="ONLINE_RUN",
+                source_run_id=run.id,
+            )
+            session.add(issue)
+            await session.commit()
+            run_id, issue_id = run.id, issue.id
+
+        async with AsyncSessionLocal() as session:
+            await session.execute(
+                text("delete from agent_run where id = :id"), {"id": run_id}
+            )
+            await session.commit()
+
+        async with AsyncSessionLocal() as session:
+            issue = await session.get(EvalIssue, issue_id)
+            assert issue is not None
+            assert issue.source_run_id is None
+    finally:
+        async with AsyncSessionLocal() as session:
+            await session.execute(
+                text("delete from eval_issue where issue_code like 'ISS-DEL-%'")
+            )
+            await session.execute(
+                text("delete from agent_run where run_code like 'ISS-DEL-RUN-%'")
+            )
+            await session.commit()
