@@ -13,6 +13,7 @@ from app.models import (
     EvalTask,
     EvalTaskDataset,
 )
+from app.services import prompt_snapshot
 from app.services.result_scope import NON_REPLAY_RESULT_SQL
 
 STATUS_PENDING = "PENDING"
@@ -74,6 +75,10 @@ class InvalidTaskStateError(TaskServiceError):
     pass
 
 
+class InvalidConfigSnapshotError(TaskServiceError):
+    """任务配置快照格式非法（提示词内容/哈希不一致等）。"""
+
+
 async def create_task(
     session: AsyncSession,
     *,
@@ -104,6 +109,10 @@ async def create_task(
         versions.append(version)
 
     _normalize_gate_config((config_snapshot or {}).get("gate"))
+    try:
+        prompt_snapshot.validate_prompt_snapshot(config_snapshot)
+    except prompt_snapshot.PromptSnapshotError as exc:
+        raise InvalidConfigSnapshotError(str(exc)) from exc
 
     task = EvalTask(
         task_code=task_code,
